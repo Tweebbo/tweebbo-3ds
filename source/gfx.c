@@ -504,6 +504,12 @@ void gfx_furni(u16 def, const FurniPart *p, float x, float y, float scale, u32 c
   if (tex) draw_tex(tex, p->x, p->y, p->w, p->h, x, y, scale, false, color);
 }
 
+bool gfx_furni_drawn(u16 def, const FurniPart *p, float x, float y, float scale, u32 color) {
+  C3D_Tex *tex = furni_tex(def, p->page);
+  if (tex) draw_tex(tex, p->x, p->y, p->w, p->h, x, y, scale, false, color);
+  return tex != NULL;
+}
+
 void gfx_furni_icon(u16 def, float cx, float cy, float box) {
   const FurniDef *d = def_get(def);
   C3D_Tex *tex = d && d->icon_w ? furni_tex(def, d->icon_page) : NULL;
@@ -664,6 +670,14 @@ static void paint_finish(int slot) {
   }
   snprintf(rooms[slot].wall, sizeof rooms[slot].wall, "%s", W.wall);
   snprintf(rooms[slot].floor, sizeof rooms[slot].floor, "%s", W.floor);
+}
+
+/** True when the room's background is in VRAM with the current wall and floor paint, so it can
+    be drawn into another render target without repainting (Build Desk plan). */
+bool gfx_room_ready(const RoomBackground *bg) {
+  for (int k = 0; k < MAX_ROOMS; k++)
+    if (rooms[k].loaded && rooms[k].bg == bg) return !strcmp(rooms[k].wall, W.wall) && !strcmp(rooms[k].floor, W.floor);
+  return false;
 }
 
 void gfx_room_draw(const RoomBackground *bg, float x, float y, float scale) {

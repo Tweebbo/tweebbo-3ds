@@ -22,20 +22,30 @@ static struct {
   u64 pending_since, repeat_at;
   int last_dir;
   int wall_slot;
+  /** Why the ghost cannot be placed here (NULL when it fits), shown on the Build Desk card. */
+  const char *reason;
+  char reason_buf[96];
+  u64 busy_until;
 } B;
 
 bool build_active(void) { return G.on; }
+bool build_busy(u64 now) { return G.on && (B.pending || now < B.busy_until); }
+static void busy(void) { B.busy_until = now_ms() + 1500; }
+void build_touch_busy(void) { busy(); }
 
-static bool actor_at(int x, int y, bool pets_only) {
+/** 0: nobody on the tile; 1: the local player; 2: someone else. */
+static int actor_at(int x, int y, bool pets_only) {
   u64 now = now_ms();
   for (int i = 0; i < MAX_ENTS; i++) {
     const Ent *e = &W.ents[i];
     if (!e->used) continue;
-    if (!pets_only && e->x == x && e->y == y) return true;
-    if (ent_moving(e, now) && (int)(e->fx + .5f) == x && (int)(e->fy + .5f) == y) return true;
+    if ((!pets_only && e->x == x && e->y == y) ||
+        (ent_moving(e, now) && (int)(e->fx + .5f) == x && (int)(e->fy + .5f) == y)) return e->id == W.me ? 1 : 2;
   }
-  return false;
+  return 0;
 }
+
+static bool refuse(const char *why) { B.reason = why; return false; }
 
 // Builder :stackmode (server room.rs): 0 normal, 1 stack on any item, 2 flat. It lasts while
 // the player stays in the room where it was typed, like on the server.
@@ -66,34 +76,60 @@ static void wall_clamp(void) {
 
 static bool can_place(Ghost *g) {
   const FurniDef *def = def_get(g->def);
-  if (!world_can_decorate() || !def) return false;
+  B.reason = NULL;
+  if (!world_can_decorate() || !def) return refuse(TR("You cannot decorate this room."));
   if (def->kind == KIND_WALL) {
     g->z_fine=0;
     int lo, hi;
     bool ranged = furni_wall_range(g->def, &lo, &hi);
     bool door = g->rot % 2 == 0 && g->x == W.door_x + 1 && g->y == W.door_y;
-    return world_tile(g->x, g->y) && (g->rot % 2 == 0 ? !world_tile(g->x - 1, g->y) : !world_tile(g->x, g->y - 1))
-      && !door && g->z >= 8 && g->z <= 110 && (!ranged || (g->z >= lo && g->z <= hi));
+    if (!world_tile(g->x, g->y) || (g->rot % 2 == 0 ? world_tile(g->x - 1, g->y) : world_tile(g->x, g->y - 1)))
+      return refuse(TR("Choose a spot along the wall."));
+    if (door) return refuse(TR("The door must stay clear."));
+    if (g->z < 8 || g->z > 110 || (ranged && (g->z < lo || g->z > hi))) return refuse(TR("The wall ends here."));
+    return true;
   }
   bool magic=def_height_helper(def)!=0;
   const Item *original = g->ignore ? world_item(g->ignore) : NULL;
   if (original) {
-    if(!stack_mode()&&world_supports_items(original))return false;
+    if(!stack_mode()&&world_supports_items(original))return refuse(TR("Something is standing on it."));
     int ow, oh;
     def_size(original->def, original->rot, &ow, &oh);
     for (int dy = 0; dy < oh; dy++)
       for (int dx = 0; dx < ow; dx++) {
         int x = original->x + dx, y = original->y + dy;
-        if (!magic&&(def->kind != KIND_FLOOR || def->seat > 0) && actor_at(x, y, false)) return false;
+        if (!magic&&(def->kind != KIND_FLOOR || def->seat > 0) && actor_at(x, y, false)) return refuse(TR("Someone is using it."));
       }
   }
-  WorldPlacement placement;if(!world_placement(g->def,g->x,g->y,g->rot,g->ignore,stack_mode(),&placement))return false;
   int w, h;
   def_size(g->def, (u8)g->rot, &w, &h);
+  // Name the first rule the footprint breaks, in the order the server checks them.
   for (int dy = 0; dy < h; dy++)
     for (int dx = 0; dx < w; dx++) {
       int x = g->x + dx, y = g->y + dy;
-      if (!magic&&!(placement.helper_cells&(1ull<<(dy*w+dx)))&&actor_at(x, y, def->kind == KIND_FLOOR && def->seat == 0)) return false;
+      if (x == W.door_x && y == W.door_y) return refuse(TR("The door must stay clear."));
+      if (!magic && !world_tile(x, y) && !(x >= 0 && y >= 0 && x < W.w && y < W.h && world_item_at(x, y)))
+        return refuse(TR("Part of it is off the floor."));
+    }
+  WorldPlacement placement;
+  if(!world_placement(g->def,g->x,g->y,g->rot,g->ignore,stack_mode(),&placement)) {
+    for (int dy = 0; dy < h; dy++)
+      for (int dx = 0; dx < w; dx++) {
+        const Item *it = world_item_at(g->x + dx, g->y + dy);
+        const FurniDef *other = it && it->id != g->ignore ? def_get(it->def) : NULL;
+        if (other) {
+          snprintf(B.reason_buf, sizeof B.reason_buf, TR("%s is already here."), other->name);
+          return refuse(B.reason_buf);
+        }
+      }
+    return refuse(TR("This spot is taken."));
+  }
+  for (int dy = 0; dy < h; dy++)
+    for (int dx = 0; dx < w; dx++) {
+      int x = g->x + dx, y = g->y + dy;
+      int who = magic || (placement.helper_cells&(1ull<<(dy*w+dx))) ? 0 : actor_at(x, y, def->kind == KIND_FLOOR && def->seat == 0);
+      if (who == 1) return refuse(TR("Your character is in the way."));
+      if (who == 2) return refuse(TR("Someone is standing there."));
     }
   u32 height=placement.height100;
   g->z=(int)(height/100);g->z_fine=(u8)(height%100);return true;
@@ -145,8 +181,37 @@ void build_start(u16 def, u32 inv_id, u32 moving) {
   G.wall = d && d->kind == KIND_WALL;
   const Item *it = moving ? world_item(moving) : NULL;
   Ent *me = world_ent(W.me);
+  // The player stops where they are: walking would move the reference point while furnishing.
+  if (me && ent_moving(me, now_ms())) send_walk(me->x, me->y);
   if (it) { G.x = it->x; G.y = it->y; G.rot = it->rot; G.z = it->z; G.z_fine=it->z_fine; }
-  else if (me) { G.x = me->x; G.y = me->y; G.rot = def_rotation(def, 0); }
+  else if (me) {
+    // The tile in front of the player, not the one the player stands on.
+    static const s8 FRONT[8][2] = {{0, -1}, {1, -1}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}};
+    G.x = me->x + FRONT[me->dir & 7][0]; G.y = me->y + FRONT[me->dir & 7][1];
+    G.rot = def_rotation(def, 0);
+    if (!G.wall) {
+      // First free spot in rings around that tile; otherwise stay in front and explain why.
+      // The first pass keeps the tiles next to the door free, so a suggestion never blocks the
+      // way in; the second accepts them if nothing else fits.
+      int fx = G.x, fy = G.y;
+      bool found = false;
+      for (int pass = 0; pass < 2 && !found; pass++)
+        for (int r = 0; r <= 8 && !found; r++)
+          for (int dy = -r; dy <= r && !found; dy++)
+            for (int dx = -r; dx <= r && !found; dx++) {
+              if ((dx < 0 ? -dx : dx) != r && (dy < 0 ? -dy : dy) != r) continue;
+              Ghost probe = G; probe.x = fx + dx; probe.y = fy + dy;
+              if (probe.x < 0 || probe.y < 0 || probe.x >= W.w || probe.y >= W.h) continue;
+              if (!pass) {
+                int w, h;
+                def_size(probe.def, (u8)probe.rot, &w, &h);
+                if (W.door_x >= probe.x - 1 && W.door_x <= probe.x + w && W.door_y >= probe.y - 1 && W.door_y <= probe.y + h) continue;
+              }
+              if (can_place(&probe)) { G.x = probe.x; G.y = probe.y; found = true; }
+            }
+      if (!found && !world_tile(fx, fy)) { G.x = me->x; G.y = me->y; }
+    }
+  }
   if (G.wall) {
     // Start at the wall slot closest to the item or the player.
     static WallSlot slots[256];
@@ -161,7 +226,9 @@ void build_start(u16 def, u32 inv_id, u32 moving) {
     wall_clamp();
   }
   G.ok = can_place(&G);
+  busy();
   ui_close();
+  ui_build_reset();
 }
 
 void build_cancel(void) {
@@ -186,6 +253,28 @@ void build_result(u32 item_id) {
 }
 
 void build_notice(void) { B.pending = false; }
+
+/** Map tap at fractional tile coordinates: walls take the nearest wall edge to the stylus. */
+void build_tap_point(float fx, float fy) {
+  if (!G.on || B.pending) return;
+  busy();
+  if (G.wall) {
+    static WallSlot slots[256];
+    int n = wall_slots(slots, 256), best = -1;
+    float best_d = 9;
+    for (int i = 0; i < n; i++) {
+      // The middle of the slot's wall edge: rot 0 is the x-1 side, rot 1 the y-1 side.
+      float ex = slots[i].x + (slots[i].rot == 1 ? .5f : 0), ey = slots[i].y + (slots[i].rot == 0 ? .5f : 0);
+      float d = (ex - fx) * (ex - fx) + (ey - fy) * (ey - fy);
+      if (d < best_d) { best_d = d; best = i; }
+    }
+    if (best >= 0) { B.wall_slot = best; wall_apply(); wall_clamp(); }
+  } else {
+    int x = (int)floorf(fx), y = (int)floorf(fy);
+    if (x >= 0 && y >= 0 && x < W.w && y < W.h) { G.x = x; G.y = y; }
+  }
+  G.ok = can_place(&G);
+}
 
 void build_tap_tile(int x, int y) {
   if (!G.on || B.pending) return;
@@ -218,6 +307,10 @@ bool build_input(u32 down, u32 held, u64 now) {
   if (B.pending && now - B.pending_since > 8000) B.pending = false;
   if (down & KEY_B) { build_cancel(); return true; }
   if (down & KEY_A) { place(); return true; }
+  // X pulls back to the 0.5x overview (L and R stay rotate / height); the camera follows the ghost.
+  if (down & KEY_X) { scene_toggle_overview(); busy(); }
+  // Y: the 2.5D view on the touch screen switches between the whole room and close to the item.
+  if (down & KEY_Y) { ui_build_zoom(); busy(); }
   if (B.pending) return true;
   if (down & (KEY_L | KEY_R)) {
     if (G.wall) {
@@ -228,6 +321,7 @@ bool build_input(u32 down, u32 held, u64 now) {
       wall_clamp();
     } else G.rot = def_rotation(G.def, (u8)((G.rot + 1) & 3));
     G.ok = can_place(&G);
+    busy();
   }
   int dir = pad_dir(held);
   if (dir < 0) { B.last_dir = -1; return true; }
@@ -242,36 +336,58 @@ bool build_input(u32 down, u32 held, u64 now) {
       if (nx >= 0 && ny >= 0 && nx < W.w && ny < W.h) { G.x = nx; G.y = ny; }
     }
     G.ok = can_place(&G);
+    busy();
     B.repeat_at = now + (dir == B.last_dir ? 110 : 320);
     B.last_dir = dir;
   }
   return true;
 }
 
+const char *build_state_text(void) {
+  return B.pending ? TR("Placing…") : G.ok ? TR("Fits here. A places it.") : B.reason ? B.reason : TR("This spot is taken.");
+}
+
+/** A Build Desk action: a 26 px touch target with the matching button shown at its right. */
+static bool desk_button(float x, float w, const char *label, const char *key, u32 face, bool enabled) {
+  const float y = BOT_H - BD_BAR_H + 2, h = BD_BAR_H - 4;
+  bool down = enabled && T.held && !T.dragging && T.x0 >= x && T.y0 >= y && T.x0 < x + w && T.y0 < y + h;
+  fill_round(x, y, w, h, 6, sk_rgb(enabled ? 0x0b1216 : 0x3b464c));
+  fill_round(x + 1, y + 1, w - 2, h - 2, 5, sk_rgb(!enabled ? 0x56636a : down ? 0x1c2830 : face));
+  u32 ink = enabled ? 0xffffff : 0xa9b3b8;
+  float kw = text_width(key, 9) + 8;
+  fill_round(x + w - kw - 4, y + 6, kw, 14, 7, sk_rgba(0x000000, 90));
+  sk_text(key, x + w - kw / 2 - 4, y + 7, 9, ink, 1, kw);
+  sk_text(label, x + (w - kw - 4) / 2 + 1, y + 6, 11, ink, 1, w - kw - 10);
+  return enabled && sk_hit(x, y, w, h);
+}
+
+/** Build Desk: a slim item strip, the room in 2.5D below it, and big actions at the bottom. */
 void build_draw_panel(u64 now) {
-  (void)now;
+  // The view first: the strip and the bar are drawn over its edges.
+  ui_build_map(now);
   const FurniDef *d = def_get(G.def);
-  sk_window(WIN_X, WIN_Y, WIN_W, WIN_H, B.moving ? TR("Move item") : TR("Place item"));
-  sk_content(IN_X, IN_Y, IN_W, IN_H);
-  fill_round(IN_X + 6, IN_Y + 6, 52, 52, 4, sk_rgb(SK_WHITE));
-  gfx_furni_icon(G.def, IN_X + 32, IN_Y + 32, 46);
-  sk_text(d ? d->name : TR("Item"), IN_X + 66, IN_Y + 8, 12, SK_TEXT, 0, IN_W - 72);
-  const char *state = B.pending ? "Placing…" : G.ok ? "Free spot: press A to place." : G.wall ? "Choose a free spot on the wall." : "This spot is taken.";
-  sk_text(state, IN_X + 66, IN_Y + 26, 10.5f, B.pending ? SK_DIM : G.ok ? SK_GO : SK_DANGER, 0, IN_W - 72);
+  const float sy = HEAD_H;
+  fill_rect(0, sy, BOT_W, BD_STRIP_H, sk_rgb(0x22343c));
+  fill_rect(0, sy + BD_STRIP_H - 1, BOT_W, 1, sk_rgb(0x0b1216));
+  fill_round(3, sy + 2, BD_STRIP_H - 4, BD_STRIP_H - 4, 3, sk_rgb(SK_WHITE));
+  gfx_furni_icon(G.def, 3 + (BD_STRIP_H - 4) / 2.f, sy + BD_STRIP_H / 2.f, BD_STRIP_H - 6);
   char pos[48];
-  if(G.z_fine)snprintf(pos,sizeof pos,"Tile %d, %d  ·  height %d.%02u",G.x,G.y,G.z,G.z_fine);
-  else snprintf(pos, sizeof pos, "Tile %d, %d  ·  height %d", G.x, G.y, G.z);
-  sk_text(pos, IN_X + 66, IN_Y + 42, 10, SK_DIM, 0, IN_W - 72);
-  float y = IN_Y + 66;
-  sk_paragraph(G.wall ? TR("Circle Pad / D-Pad: slide along the wall\nL / R: lower / raise\nA: place   B: cancel   Tap the map to jump")
-                      : TR("Circle Pad / D-Pad: move\nL / R: rotate\nA: place   B: cancel   Tap the map to jump"),
-               IN_X + 8, y, IN_W - 16, 10.5f, SK_TEXT, 4);
-  float by = IN_Y + IN_H - 24, bw = (IN_W - 24) / 3;
-  if (sk_button(IN_X + 6, by, bw, G.wall ? TR("Raise (R)") : TR("Rotate (L/R)"), !B.pending)) {
+  if (G.z_fine && !G.wall) snprintf(pos, sizeof pos, "%d, %d · %d.%02u", G.x, G.y, G.z, G.z_fine);
+  else snprintf(pos, sizeof pos, "%d, %d · %d", G.x, G.y, G.z);
+  float pw = sk_text(pos, BOT_W - 6, sy + 5, 9, 0x9aa7ad, 2, 80);
+  sk_text(d ? d->name : TR("Item"), BD_STRIP_H + 3, sy + 4, 11, 0xffffff, 0, BOT_W - BD_STRIP_H - 14 - pw);
+  // Action bar in place of the toolbar: rotate (or raise), view, place, cancel.
+  const float by = BOT_H - BD_BAR_H;
+  fill_rect(0, by, BOT_W, BD_BAR_H, sk_rgb(0x15232a));
+  fill_rect(0, by, BOT_W, 1, sk_rgb(0x000000));
+  float w = (BOT_W - 10) / 4.f;
+  if (desk_button(2, w, G.wall ? TR("Raise") : TR("Rotate"), "L/R", 0x3d5866, !B.pending)) {
     if (G.wall) { G.z = G.z + 6 > 110 ? 110 : G.z + 6; wall_clamp(); }
     else G.rot = def_rotation(G.def, (u8)((G.rot + 1) & 3));
     G.ok = can_place(&G);
+    busy();
   }
-  if (sk_button(IN_X + 12 + bw, by, bw, TR("Place (A)"), G.ok && !B.pending)) place();
-  if (sk_button(IN_X + 18 + bw * 2, by, bw, TR("Cancel (B)"), !B.pending)) build_cancel();
+  if (desk_button(4 + w, w, ui_build_close() ? TR("Zoom out") : TR("Zoom in"), "Y", 0x3d5866, true)) { ui_build_zoom(); busy(); }
+  if (desk_button(6 + 2 * w, w, TR("Place"), "A", 0x2f7a3b, G.ok && !B.pending)) place();
+  if (desk_button(8 + 3 * w, w, TR("Cancel"), "B", 0x8a3a30, !B.pending)) { build_cancel(); return; }
 }

@@ -67,15 +67,16 @@ void support_draw(u64 now) {
   if (tab == 0) {
     fill_round(IN_X + 2, IN_Y + 22, IN_W - 4, IN_H - 22, 4, sk_rgb(0xfff8dc));
     sk_text(TR("Keep the hotel open"), tx, y, 11.5f, 0x6b4a00, 0, tw); y += 15;
-    y += sk_paragraph(TR("Donate $5+ for these benefits:"), tx, y, tw, 9, SK_TEXT, 2);
+    y += sk_paragraph(TR("Donate $9.99+ for these benefits:"), tx, y, tw, 9, SK_TEXT, 2);
     static const char *perks[] = {
       "- Tweebbo Club for life",
       "- VIP badge on your profile",
       "- 100 credits for hanging out",
       "- 10,000 credits the first time",
+      "- GoPenguin membership when linked",
     };
     y += 2;
-    for (int i = 0; i < 4; i++) { sk_text(perks[i], tx, y, 9, SK_TEXT, 0, tw); y += 12; }
+    for (int i = 0; i < 5; i++) { sk_text(TR(perks[i]), tx, y, 9, SK_TEXT, 0, tw); y += 12; }
     if (me && (me->flags & FLAG_CLUB)) sk_text(TR("You are a Club member. Thank you!"), tx, y + 1, 8.5f, SK_GO, 0, tw);
     if (paylink_state() == PAY_IDLE) sk_paragraph(TR("A: Pay by phone. Crypto and custom amounts available."), tx, foot_y, tw, 8.5f, SK_DIM, 2);
     else pay_status(tx, foot_y, tw);

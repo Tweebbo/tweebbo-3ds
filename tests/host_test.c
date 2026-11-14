@@ -13,6 +13,7 @@ static u64 clock_ms = 1000000;
 u64 now_ms(void) { return clock_ms; }
 void dbg_log(const char *fmt, ...) { (void)fmt; }
 int rnd_range(int lo, int hi) { return hi <= lo ? lo : lo + rand() % (hi - lo); }
+const char *tw_translate(const char *source) { return source ? source : ""; }
 
 static int chats, notices, rooms;
 static char last_chat[256];
@@ -174,5 +175,28 @@ int main(void) {
     printf("Game room %s: floor, walking and light layers checked.\n",slug);
   }
   puts("OK");
+
+  {
+    // My offline room: furniture comes from the offline box; a taken spot and the door are refused,
+    // and picking a piece up returns it to the box.
+    sim_start("my-room",clock_ms);w_begin(&w,C_HELLO);w_u16(&w,PROTOCOL_VERSION);w_str(&w,"");w_str(&w,"");send_msg(&w);
+    assert(!strcmp(W.slug,"my-room")&&W.owner==W.guest_id&&W.inv_n>=2);
+    int box=W.inv_n,a=-1,b=-1;
+    for(int i=0;i<W.inv_n;i++){const FurniDef *d=def_get(W.inv[i].def);if(!d||(d->kind!=KIND_BLOCK&&d->kind!=KIND_SIT))continue;if(a<0)a=i;else if(b<0)b=i;}
+    assert(a>=0&&b>=0);
+    u32 ida=W.inv[a].id,idb=W.inv[b].id;
+    int cx=W.w/2,cy=W.h/2;assert(W.rows[cy*W.w+cx]!='x');
+    int count=0;for(int i=0;i<MAX_ITEMS;i++)count+=W.items[i].used;
+    w_begin(&w,C_PLACE);w_var(&w,ida);w_u8(&w,cx);w_u8(&w,cy);w_u8(&w,0);w_u16(&w,0);send_msg(&w);
+    int after=0;for(int i=0;i<MAX_ITEMS;i++)after+=W.items[i].used;assert(after==count+1&&W.inv_n==box-1);
+    int before=notices;
+    w_begin(&w,C_PLACE);w_var(&w,idb);w_u8(&w,cx);w_u8(&w,cy);w_u8(&w,0);w_u16(&w,0);send_msg(&w);
+    w_begin(&w,C_PLACE);w_var(&w,idb);w_u8(&w,W.door_x);w_u8(&w,W.door_y);w_u8(&w,0);w_u16(&w,0);send_msg(&w);
+    after=0;for(int i=0;i<MAX_ITEMS;i++)after+=W.items[i].used;assert(after==count+1&&notices==before+2&&W.inv_n==box-1);
+    u32 placed=0;for(int i=0;i<MAX_ITEMS;i++)if(W.items[i].used&&W.items[i].x==cx&&W.items[i].y==cy)placed=W.items[i].id;assert(placed);
+    w_begin(&w,C_PICKUP);w_var(&w,placed);send_msg(&w);
+    after=0;for(int i=0;i<MAX_ITEMS;i++)after+=W.items[i].used;assert(after==count&&W.inv_n==box);
+    printf("My offline room: place, refused overlap and door, pick up.\n");
+  }
   return 0;
 }

@@ -19,6 +19,10 @@ enum { S_ROOM_RIGHTS = 136, S_KICKED = 137, S_AFK = 145 };
 enum { C_ACTIVE = 25 };
 enum { C_EFFECT = 26, C_TYPING = 27, S_TYPING = 148 };
 enum { C_FURNITURE = 28, S_FURNITURE = 149 };
+/* Away tags (var count, {var id, u8 state 0/1 auto/2 own text, str text}) and console icon
+   colours (c2s u8 style; s2c var count, {var id, u8 style}). Older servers never send them. */
+enum { C_BADGE_STYLE = 30 /* 29 is the stability channel */, S_AWAY = 159, S_BADGE_STYLE = 160 };
+#define BADGE_STYLE_COUNT 8
 enum { S_ROOM_PRECISE = 151, S_ENTITY_ADD_PRECISE, S_DELTAS_PRECISE, S_ITEM_ADD_PRECISE, S_ITEM_UPDATE_PRECISE, S_SLIDE_PRECISE };
 /* Native device of a player: var count, then {var entity id, u8 device}. Added for cross-play
    (3DS, Nintendo Switch, PlayStation Vita); older servers never send it. */

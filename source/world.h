@@ -4,7 +4,9 @@
 #include "common.h"
 
 #define MAX_ENTS 128
-#define MAX_ITEMS 512
+/* Items kept from a room snapshot. The server sends every item; anything beyond this is counted
+   in World.items_hidden and announced, never dropped silently. */
+#define MAX_ITEMS 1024
 #define MAX_SIDE 64
 #define NAME_CAP 33
 #define MAX_INV 1024
@@ -13,6 +15,9 @@ enum { CURVE_FULL=0x40, CURVE_PENDING=0x80 };
 typedef struct {
   bool used;
   u8 z_fine;
+  /** Console icon colour (S_BADGE_STYLE) and away tag (S_AWAY: 1 automatic, 2 own text);
+   *  they fill the padding before `id`, inside the 128-byte budget. */
+  u8 badge_style, away;
   u32 id, guest;
   char name[NAME_CAP];
   u8 x, y, dir, flags, next_x, next_y;
@@ -95,7 +100,11 @@ typedef struct {
   bool in_room;
   char rows[MAX_SIDE * MAX_SIDE];
   Ent ents[MAX_ENTS];
+  /** Own away texts (S_AWAY state 2), outside Ent to keep its memory budget. */
+  struct { u32 id; char text[24]; } away_text[16];
   Item items[MAX_ITEMS];
+  /** Items of this room the console could not keep (0 when the whole room fits). */
+  u32 items_total, items_hidden;
 } World;
 
 extern World W;
@@ -108,8 +117,13 @@ bool world_placement_height100(u16 def,int x,int y,int rot,u32 ignore,int stack_
 typedef struct {u32 height100;u64 helper_cells;} WorldPlacement;
 bool world_placement(u16 def,int x,int y,int rot,u32 ignore,int stack_mode,WorldPlacement *placement);
 bool world_walkable_tile(int x,int y);
+/** Pad walking: floors pass, gates need state, seats/beds/teleporters only as the goal. */
+bool world_walk_passable(int x,int y,bool goal);
 bool world_supports_items(const Item *item);
 Ent *world_ent(u32 id);
+/** Away text of an entity (S_AWAY state 2), "" when none. */
+const char *world_away_text(u32 id);
+void world_set_away_text(u32 id, const char *text);
 bool world_club_member(void);
 /** Same as State.canDecorate: only the creator of a private room. */
 bool world_can_decorate(void);

@@ -59,6 +59,7 @@ static const char *SCOPES[] = {"all", "public", "mine"};
 
 // Public rooms packed into the offline simulation (tools/pack.py ROOMS).
 static const struct { const char *slug, *title; } OFFLINE_ROOMS[] = {
+  {"my-room", "My offline room"},
   {"lobby", "Classic Lobby"},
   {"park", "Classic Park"},
   {"pool", "The Pool"},
@@ -88,11 +89,11 @@ static void offline_rows(void) {
     if (!room_matches(OFFLINE_ROOMS[i].title, NV.query) && !room_matches(OFFLINE_ROOMS[i].slug, NV.query)) continue;
     RoomRow *row = &NV.rooms[NV.n++];
     snprintf(row->slug, sizeof row->slug, "%s", OFFLINE_ROOMS[i].slug);
-    utf8_copy(row->title, sizeof row->title, OFFLINE_ROOMS[i].title);
-    row->pub = true;
-    row->mine=false;row->locked=false;row->credits=!strcmp(row->slug,"casino");row->bar=!strcmp(row->slug,"afterhours");row->igloo=!strcmp(row->slug,"igloo");row->featured=row->credits||row->bar||!strcmp(row->slug,tw_reception_slug());
-    row->online=0;row->priority=!strcmp(row->slug,tw_reception_slug())?10:row->credits?20:row->bar?25:2147483647;
-    utf8_copy(row->activity,sizeof row->activity,row->credits?"Casino games":row->bar?"Drinks and smokes":row->featured?"Welcome":"");
+    utf8_copy(row->title, sizeof row->title, TR(OFFLINE_ROOMS[i].title));
+    row->mine=!strcmp(row->slug,"my-room");
+    row->pub = !row->mine;row->locked=false;row->credits=!strcmp(row->slug,"casino");row->bar=!strcmp(row->slug,"afterhours");row->igloo=!strcmp(row->slug,"igloo");row->featured=row->mine||row->credits||row->bar||!strcmp(row->slug,tw_reception_slug());
+    row->online=0;row->priority=row->mine?1:!strcmp(row->slug,tw_reception_slug())?10:row->credits?20:row->bar?25:2147483647;
+    utf8_copy(row->activity,sizeof row->activity,row->mine?TR("Furnish it freely"):row->credits?"Casino games":row->bar?"Drinks and smokes":row->featured?"Welcome":"");
   }
   for (const GameRoomPort *p = game_room_ports; p->model && NV.n < MAX_ROOMS; p++) {
     for (int i = 0; i < room_model_count; i++) {
@@ -619,7 +620,7 @@ void shop_draw(u64 now) {
   if (!SH.query[0]&&!strcmp(pg->layout, "ctlg_spaces")) { spaces_draw(gx + 2, IN_Y + 25, gw - 4, now); return; }
   spaces_reset(true);
   if(!SH.query[0]&&!strcmp(pg->id,"60")){
-    sk_paragraph(TR("Donate $5.00 USD or more for Tweebbo Club for life, Club and VIP badges and extra credits. Review the amount before paying."),gx+2,IN_Y+26,gw-4,10,SK_TEXT,7);
+    sk_paragraph(TR("Donate $9.99 USD or more for Tweebbo Club for life, Club and VIP badges and extra credits. Review the amount before paying."),gx+2,IN_Y+26,gw-4,10,SK_TEXT,7);
     if(sk_button(gx+2,IN_Y+112,gw-4,TR("Get Tweebbo Club"),net_online()))ui_open(P_SUPPORT);
     return;
   }

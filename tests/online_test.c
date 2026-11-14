@@ -15,6 +15,7 @@
 
 u64 now_ms(void) { struct timeval tv; gettimeofday(&tv, NULL); return (u64)tv.tv_sec * 1000 + (u64)tv.tv_usec / 1000; }
 void dbg_log(const char *fmt, ...) { (void)fmt; }
+const char *tw_translate(const char *source) { return source ? source : ""; }
 int rnd_range(int lo, int hi) { return hi <= lo ? lo : lo + rand() % (hi - lo); }
 
 static int rooms, chats, transfers;

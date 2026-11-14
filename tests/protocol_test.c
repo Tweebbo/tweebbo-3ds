@@ -146,19 +146,20 @@ static void placement_height_cases(void) {
   puts("Native placement: exact support fractions, ignored item, flat mode, height limit, blockers beyond sixteen items and precise support thresholds passed.");
 }
 static void magic_placement_cases(void) {
-  int restricted=0;
+  int waived=0;
   for(int i=0;i<cat_offer_count;i++){
     const CatOffer *o=&cat_offers[i];
-    bool expected=o->def==40498||o->def==40499||o->def==40502||o->def==40503||o->def==40504;
-    assert((o->requires_club!=0)==expected);restricted+=o->requires_club!=0;
+    bool stack=o->def==40498||o->def==40499||o->def==40502||o->def==40503||o->def==40504;
+    // The owner waived the source Club restriction on the five Stack Magic Tile offers on 2026-11-05.
+    assert(o->requires_club==0);waived+=stack;
   }
-  assert(restricted==5);
+  assert(waived==5);
   u32 previous_me=W.me;Ent previous_ent=W.ents[0];W.me=UINT32_MAX;
   W.ents[0]=(Ent){.used=true,.id=UINT32_MAX};assert(!world_club_member());
   W.ents[0].flags=FLAG_CLUB;assert(world_club_member());
   W.ents[0].flags=0;assert(!world_club_member());
   W.ents[0].id=123;assert(!world_club_member());W.me=previous_me;W.ents[0]=previous_ent;
-  puts("Native Club catalogue: five source restrictions, active-player membership, expiry and unchanged offer padding passed.");
+  puts("Native Club catalogue: five source restrictions waived, active-player membership, expiry and unchanged offer padding passed.");
   const FurniDef *stack=NULL,*walk=NULL,*large=NULL;
   for(int i=0;i<furni_def_count;i++){
     const FurniDef *d=&furni_defs[i];

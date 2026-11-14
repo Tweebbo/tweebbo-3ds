@@ -15,6 +15,7 @@ endif
 include $(DEVKITARM)/3ds_rules
 
 BUILD_PROFILE ?= release
+STABILITY_DIAGNOSTICS ?= 0
 TARGET      := tweebbo
 BUILD       := obj
 OUTPUT_DIR  := out
@@ -47,6 +48,7 @@ ICON        := assets/icon.png
 ARCH     := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 CFLAGS   := -g -Wall -O2 -mword-relocations -ffunction-sections -std=gnu11 $(ARCH)
 CFLAGS   += $(INCLUDE) -D__3DS__ -Wno-format-truncation -Wno-missing-field-initializers
+CFLAGS   += -DSTABILITY_DIAGNOSTICS=$(STABILITY_DIAGNOSTICS)
 CFLAGS   += -DCONFIG_VERSION='"2026-06-04"' -D_GNU_SOURCE
 ifeq ($(BUILD_PROFILE),debug)
 CFLAGS   += -DTWEEBBO_DEBUG=1 -DAPP_VERSION='"$(shell cat $(TOPDIR)/VERSION)-debug"'
@@ -82,7 +84,7 @@ export _3DSXFLAGS += --smdh=$(OUTPUT).smdh --romfs=$(CURDIR)/$(ROMFS)
 .PHONY: all clean
 
 all: $(BUILD)
-	@printf '%s\n' '$(BUILD_PROFILE)|$(TWEEBBO_SERVER)|$(shell cat VERSION)|$(LIBCTRU_BUILD_ID)' > $(BUILD)/config.next
+	@printf '%s\n' '$(BUILD_PROFILE)|$(TWEEBBO_SERVER)|$(shell cat VERSION)|$(LIBCTRU_BUILD_ID)|$(STABILITY_DIAGNOSTICS)' > $(BUILD)/config.next
 	@cmp -s $(BUILD)/config.next $(BUILD)/config.stamp || { mv $(BUILD)/config.next $(BUILD)/config.stamp; rm -f $(BUILD)/*.o; }
 	@mkdir -p $(OUTPUT_DIR)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile

@@ -9,6 +9,7 @@ static u64 clock_ms=1000000;
 u64 now_ms(void){return clock_ms;}
 void dbg_log(const char *format,...){(void)format;}
 int rnd_range(int lo,int hi){return hi<=lo?lo:lo+rand()%(hi-lo);}
+const char *tw_translate(const char *source){return source?source:"";}
 void on_room(void){}
 void on_chat(u32 id,const char *text){(void)id;(void)text;}
 void on_notice(const char *text){(void)text;}

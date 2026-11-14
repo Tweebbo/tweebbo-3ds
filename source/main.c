@@ -1,3 +1,4 @@
+#include "catalog.h"
 #include "wired_clicks.h"
 #include "wired_feedback.h"
 #include "wired_visuals.h"
@@ -33,6 +34,7 @@
 #include "music.h"
 #include "frame_pacing.h"
 #include "power_profile.h"
+#include "stability_client.h"
 #include "power_settings.h"
 
 #define PROFILE DATA_DIR "/profile.txt"
@@ -43,7 +45,15 @@ u32 __stacksize__ = 256 * 1024;
 u64 now_ms(void) { return osGetTime(); }
 int rnd_range(int lo, int hi) { return hi <= lo ? lo : lo + (int)((u32)rand() % (u32)(hi - lo)); }
 
-void on_room(void) { u64 now = now_ms(); pool_room_changed(); music_room_changed(); scene_room_changed(now); ui_room_changed(); }
+void on_room(void) {
+  u64 now = now_ms(); pool_room_changed(); music_room_changed(); scene_room_changed(now); ui_room_changed();
+  // Never pretend a room is complete: say how much of it this console can show.
+  if (W.items_hidden) {
+    char text[128];
+    snprintf(text, sizeof text, TR("This room has %lu items. This console shows the first %d."), (unsigned long)W.items_total, MAX_ITEMS);
+    ui_toast(text, now);
+  }
+}
 void on_styled_chat(u32 eid,const char *text,s8 width,u8 flags){if(ui_chat_blocked(eid))return;scene_chat_styled(eid,text,now_ms(),width,flags);ui_chat_styled(eid,text,flags);}
 void on_chat(u32 eid, const char *text) {
   if (ui_chat_blocked(eid)) return;
@@ -194,6 +204,7 @@ int main(int argc, char **argv) {
   threadOnException(on_exception, exception_stack + sizeof exception_stack, WRITE_DATA_TO_HANDLER_STACK);
   gfxInitDefault();
   romfsInit();
+  catalog_init();
   APT_CheckNew3DS(&update_new_model);aptHook(&update_hook,update_lifecycle,NULL);
   srand((unsigned)osGetTime());
   C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
@@ -276,6 +287,21 @@ int main(int argc, char **argv) {
           furniture_open(item);furniture_probe_previous=serial;dbg_log("Furniture fixture requested %u (%u)",serial,item);
         }
       }
+      if(store_load("build-probe",value,sizeof value)){
+        // Build Desk review fixture: "serial:def" opens build mode with an inventory item of that
+        // definition; "serial:0" only logs the room and draw counters.
+        static unsigned build_probe_previous;
+        extern void build_start(u16 def, u32 inv_id, u32 moving);
+        unsigned serial,def;char extra;
+        if(sscanf(value,"%u:%u%c",&serial,&def,&extra)==2&&serial&&serial!=build_probe_previous){
+          build_probe_previous=serial;
+          if(def){for(int i=0;i<W.inv_n;i++)if(W.inv[i].def==def){build_start((u16)def,W.inv[i].id,0);break;}}
+          int items=0;for(int i=0;i<MAX_ITEMS;i++)items+=W.items[i].used;
+          SceneStats st;scene_stats(&st);
+          dbg_log("Build fixture %u: def %u, room items %d/%d, draw %d/%d, ghost parts %d, avatars drawn %d, ghost %d,%d ok %d",
+                  serial,def,items,MAX_ITEMS,st.drawn,st.capacity,st.ghost_parts,st.avatars,G.x,G.y,(int)G.ok);
+        }
+      }
       if(store_load("height-probe",value,sizeof value)){
         unsigned serial,x,y,height;char extra;
         if(sscanf(value,"%u:%u:%u:%u%c",&serial,&x,&y,&height,&extra)==4&&serial&&serial!=height_probe_previous){
@@ -299,6 +325,7 @@ int main(int argc, char **argv) {
     bool active = hidKeysHeld() || hidKeysDown() || hidKeysUp() ||
       ui_animation_active(now) || scene_animation_active(now) || fastfood_active() || battle_active();
     power_tick(now,active);
+    stability_client_metrics(0,power_profile.current.cpu|(battery_saver?4u:0u));
     if (!frame_pacing_draw(&pacing, now, active)) {
       C3D_FrameSync();
       continue;
@@ -349,6 +376,7 @@ int main(int argc, char **argv) {
   update_shutdown();
   aptUnhook(&update_hook);
   music_exit();
+  stability_client_close();
   net_stop();
   fastfood_close();
   battle_close();

@@ -17,6 +17,8 @@ void gfx_exit(void);
 void gfx_sprite(int page, int sx, int sy, int sw, int sh, float x, float y, float scale, bool flip, u32 color);
 /** Furniture layer: loads its texture from romfs:/furni on demand (LRU cache). */
 void gfx_furni(u16 def, const FurniPart *part, float x, float y, float scale, u32 color);
+/** Like gfx_furni; false when the texture is not loaded yet (the caller can try again later). */
+bool gfx_furni_drawn(u16 def, const FurniPart *part, float x, float y, float scale, u32 color);
 /** Catalogue icon of a furniture item, centered on (cx, cy) and shrunk to fit `box`. */
 void gfx_furni_icon(u16 def, float cx, float cy, float box);
 /** Catalogue icon at a whole-number zoom (top-screen preview). */
@@ -42,6 +44,7 @@ const RoomBackground *gfx_room(const char *model);
 /** Frees the loaded room background. */
 void gfx_room_release(void);
 void gfx_room_draw(const RoomBackground *bg, float x, float y, float scale);
+bool gfx_room_ready(const RoomBackground *bg);
 /** Loads the pages of a layered public room (freeing the previous one). NULL if it has none. */
 const Scene *gfx_scene(const char *model);
 void gfx_scene_sprite(const SceneSprite *s, float x, float y, float zoom, u8 alpha);

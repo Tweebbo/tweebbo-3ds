@@ -40,6 +40,12 @@ void battle_ui_input(u32 down,u32 held,u64 now);
 void battle_ui_draw(u64 now);
 #define BAR_H 34
 #define BAR_Y (BOT_H - BAR_H)
+/* Build Desk: a 22 px item strip under the header, the 2.5D room view, and a 30 px action bar
+   in place of the toolbar. */
+#define BD_STRIP_H 22
+#define BD_BAR_H 30
+#define BD_MAP_Y (HEAD_H + BD_STRIP_H)
+#define BD_MAP_H (BOT_H - BD_BAR_H - BD_MAP_Y)
 #define WIN_X 2
 #define WIN_Y (HEAD_H + 1)
 #define WIN_W (BOT_W - 4)
@@ -80,6 +86,8 @@ void friends_poll(u64 now);
 bool friends_is_blocked(u32 guest);
 int friends_badge(void);
 void friends_act(const char *action, u32 peer, const char *text);
+/** B in an open conversation returns to the chat list (true when it did). */
+bool friends_back(void);
 void pets_draw(u64 now);
 
 // Build mode (build.c).
@@ -91,6 +99,18 @@ void build_cancel(void);
 bool build_input(u32 down, u32 held, u64 now);
 void build_draw_panel(u64 now);
 void build_tap_tile(int x, int y);
+/** Build Desk map tap at fractional tile coordinates (walls snap to the nearest wall edge). */
+void build_tap_point(float fx, float fy);
+/** The live room plan under the Build Desk card: ghost, viewport, players and map taps. */
+void ui_build_map(u64 now);
+/** Build Desk view zoom: whole room or close to the item (Y). Reset when build mode starts. */
+void ui_build_reset(void);
+/** Keeps build mode drawing every frame while the stylus pans the view. */
+void build_touch_busy(void);
+/** "Fits here. A places it." or why it does not fit. */
+const char *build_state_text(void);
+void ui_build_zoom(void);
+bool ui_build_close(void);
 /** The server confirmed (ITEM_ADD/UPDATE) or rejected (NOTICE) the placement. */
 void build_result(u32 item_id);
 void build_notice(void);

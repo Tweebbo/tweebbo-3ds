@@ -23,6 +23,9 @@ static void update_show_progress(void);
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <ctype.h>
 #include "assets.h"
 #include "avatar.h"
 #include "catalog.h"
@@ -39,13 +42,17 @@ static void update_show_progress(void);
 #include "osk.h"
 #include "feedback.h"
 #include "world.h"
+#include "walk_pad.h"
 #include "update.h"
 
 #define LOG_MAX 160
+#define CHAT_TIME_W 28
 
 Keys K;
 
-typedef struct { char name[24], text[104]; u32 color; } LogLine;
+/* One chat row: `when` is the console clock (seconds), `sep` marks a date row. The rows of each
+   room are also appended to the SD card (chat_file), so the history survives sessions. */
+typedef struct { char name[24], text[104]; u32 color, when; u8 sep; } LogLine;
 
 static struct {
   Panel panel;
@@ -63,9 +70,7 @@ static struct {
   int preview_dir;
   int look_tab, look_page, look_sel, look_sex;
   // Walking with the pad
-  int stick_dir;
-  u64 stick_sent;
-  int sent_x, sent_y;
+  WalkPad walk;
   // Minimap
   float mm_tile, mm_ox, mm_oy;
   // Hotel alerts (queue)
@@ -91,7 +96,8 @@ static struct {
   ListState settings_list;
   bool language_picker;
   bool power_picker;
-} U = {.stick_dir = -1, .preview_dir = 2};
+  bool badge_picker;
+} U = {.preview_dir = 2};
 
 // ---------------------------------------------------------------- helpers
 
@@ -138,7 +144,31 @@ void ui_confirm(const char *text, const char *yes, void (*fn)(void *), void *ctx
 
 // ---------------------------------------------------------------- world events
 
+// Console icon colour: chosen in Help & connection, kept on the SD card, announced to the
+// room on every join (c2s BADGE_STYLE); everyone's client draws it (s2c BADGE_STYLE).
+#define BADGE_STYLE_FILE DATA_DIR "/badge-style.txt"
+static int badge_style = -1;
+static int badge_style_get(void) {
+  if (badge_style >= 0) return badge_style;
+  badge_style = 0;
+  FILE *f = fopen(BADGE_STYLE_FILE, "r");
+  if (f) { int v; if (fscanf(f, "%d", &v) == 1 && v >= 0 && v < BADGE_STYLE_COUNT) badge_style = v; fclose(f); }
+  return badge_style;
+}
+static void badge_style_send(void) {
+  Writer w; w_begin(&w, C_BADGE_STYLE); w_u8(&w, (u8)badge_style_get()); net_send(w.buf, w.len);
+}
+static void badge_style_set(int style) {
+  badge_style = style;
+  mkdir("sdmc:/3ds", 0777); mkdir(DATA_DIR, 0777);
+  FILE *f = fopen(BADGE_STYLE_FILE, "w");
+  if (f) { fprintf(f, "%d\n", style); fclose(f); }
+  if (W.in_room) badge_style_send();
+}
+
+static void chat_history_load(void);
 void ui_room_changed(void) {
+  badge_style_send();
   wired_clicks_reset();
   if(U.panel==P_WIRED_SERVICES||U.panel==P_WIRED_CHESTS)osk_cancel();
   wired_chests_reset();
@@ -156,6 +186,7 @@ void ui_room_changed(void) {
   // A connection renewal sends ROOM again: the chat is only cleared when the room changes.
   if (strcmp(U.last_slug, W.slug)) {
     U.log_n = 0;
+    chat_history_load();
     U.chat_reading = false;
     U.chat_list = (ListState){.focus = -1};
     snprintf(U.last_slug, sizeof U.last_slug, "%s", W.slug);
@@ -165,19 +196,95 @@ void ui_room_changed(void) {
   U.draft_dirty = false;
 }
 
-void ui_chat_styled(u32 eid,const char *text,u8 flags) {
-  Ent *e = world_ent(eid);
-  const char *remaining=text;
-  bool first=true;
-  do {
+// ---------------------------------------------------------------- chat history on the SD card
+
+static void chat_file(char *out, size_t cap) {
+  char safe[48];
+  size_t n = 0;
+  for (const char *p = W.slug; *p && n + 1 < sizeof safe; p++) safe[n++] = (isalnum((unsigned char)*p) || *p == '-' || *p == '_') ? *p : '_';
+  safe[n] = 0;
+  snprintf(out, cap, DATA_DIR "/chat/%s.txt", n ? safe : "room");
+}
+
+static u32 day_of(u32 when) { time_t t = (time_t)when; struct tm *tm = localtime(&t); return tm ? (u32)((tm->tm_year + 1900) * 10000 + (tm->tm_mon + 1) * 100 + tm->tm_mday) : when / 86400; }
+
+static void log_append(const LogLine *src, bool save) {
   if (U.log_n == LOG_MAX) {
     memmove(U.log, U.log + 1, sizeof(LogLine) * (LOG_MAX - 1)); U.log_n--;
     if (U.chat_reading) U.chat_list.scroll = fmaxf(0, U.chat_list.scroll - 15);
   }
-  LogLine *l = &U.log[U.log_n++];
+  U.log[U.log_n++] = *src;
+  if (!save || !W.slug[0]) return;
+  char path[96];
+  chat_file(path, sizeof path);
+  mkdir("sdmc:/3ds", 0777); mkdir(DATA_DIR, 0777); mkdir(DATA_DIR "/chat", 0777);
+  FILE *f = fopen(path, "a");
+  if (!f) return;
+  fprintf(f, "%u\t%u\t%u\t%s\t%s\n", (unsigned)src->when, (unsigned)src->color, (unsigned)src->sep, src->name, src->text);
+  fclose(f);
+}
+
+/** A date row ("2026-11-12") before the first line of a new day. */
+static void log_day(u32 when, bool save) {
+  u32 last = 0;
+  for (int i = U.log_n - 1; i >= 0 && !last; i--) last = U.log[i].when;
+  if (last && day_of(last) == day_of(when)) return;
+  LogLine l = {.when = when, .sep = 1, .color = SK_DIM};
+  time_t t = (time_t)when;
+  struct tm *tm = localtime(&t);
+  if (tm) strftime(l.text, sizeof l.text, "%Y-%m-%d", tm);
+  log_append(&l, save);
+}
+
+/** The saved rows of the current room (the last LOG_MAX); trims the file when it grows. */
+static void chat_history_load(void) {
+  char path[96];
+  chat_file(path, sizeof path);
+  FILE *f = fopen(path, "r");
+  if (!f) return;
+  static char line[256];
+  int lines = 0;
+  while (fgets(line, sizeof line, f)) {
+    unsigned when, color, sep;
+    char *p = line, *name, *text;
+    if (sscanf(p, "%u\t%u\t%u\t", &when, &color, &sep) != 3) continue;
+    for (int tabs = 0; tabs < 3 && p; tabs++) { p = strchr(p, '\t'); if (p) p++; }
+    if (!p) continue;
+    name = p;
+    text = strchr(p, '\t');
+    if (!text) continue;
+    *text++ = 0;
+    text[strcspn(text, "\r\n")] = 0;
+    LogLine l = {.color = color, .when = when, .sep = (u8)(sep != 0)};
+    snprintf(l.name, sizeof l.name, "%s", name);
+    snprintf(l.text, sizeof l.text, "%s", text);
+    log_append(&l, false);
+    lines++;
+  }
+  fclose(f);
+  if (lines > LOG_MAX * 3) {
+    // Keep only what is shown, so the file never grows without bound.
+    f = fopen(path, "w");
+    if (f) {
+      for (int i = 0; i < U.log_n; i++)
+        fprintf(f, "%u\t%u\t%u\t%s\t%s\n", (unsigned)U.log[i].when, (unsigned)U.log[i].color, (unsigned)U.log[i].sep, U.log[i].name, U.log[i].text);
+      fclose(f);
+    }
+  }
+  U.chat_list.scroll = fmaxf(0, U.log_n * 15 - (IN_H - 28));
+}
+
+void ui_chat_styled(u32 eid,const char *text,u8 flags) {
+  Ent *e = world_ent(eid);
+  const char *remaining=text;
+  bool first=true;
+  u32 when=(u32)time(NULL);
+  log_day(when,true);
+  do {
+  LogLine row={.when=when}, *l=&row;
   snprintf(l->name, sizeof l->name, "%s", first&&!(flags&2) ? (e ? e->name : "?") : "");
   char prefix[32];snprintf(prefix,sizeof prefix,"%s:",l->name);
-  float available=IN_W-22-(first?fminf(110,text_width(prefix,10.5f)):0);
+  float available=IN_W-22-CHAT_TIME_W-(first?fminf(110,text_width(prefix,10.5f)):0);
   size_t used=0;l->text[0]=0;
   while(*remaining){
     size_t n=1;while(((unsigned char)remaining[n]&0xc0)==0x80)n++;
@@ -191,6 +298,7 @@ void ui_chat_styled(u32 eid,const char *text,u8 flags) {
   int r = c >> 16 & 255, g = c >> 8 & 255, b = c & 255;
   if (r + g + b > 480) { r = r * 5 / 10; g = g * 5 / 10; b = b * 5 / 10; }
   l->color = (u32)r << 16 | (u32)g << 8 | (u32)b;
+  log_append(l,true);
   first=false;
   }while(*remaining);
   if (!U.chat_reading) U.chat_list.scroll = fmaxf(0, U.log_n * 15 - (IN_H - 28));
@@ -342,59 +450,56 @@ static void context_run(const Context *c, u64 now) {
 
 // ---------------------------------------------------------------- walking with the pad
 
-static const s8 SCREEN_STEP[8][2] = {{-1, -1}, {0, -1}, {1, -1}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}};
-
-static bool passable(int x, int y, bool goal) {
-  if (!world_walkable_tile(x, y)) return false;
-  Item *it = world_item_at(x, y);
-  const FurniDef *d = it ? def_get(it->def) : NULL;
-  if (!d) return true;
-  if (d->kind == KIND_FLOOR) return true;
-  if (d->flags & DEF_GATE) return it->state > 0;
-  if (d->kind == KIND_SIT || (d->flags & (DEF_LAY | DEF_TELEPORTER))) return goal;
-  return false;
+static bool walk_pass(void *ctx, int x, int y, bool goal) {
+  (void)ctx;
+  return world_walk_passable(x, y, goal);
 }
 
-static int pad_sector(u32 held, bool dpad) {
-  circlePosition cp;
-  hidCircleRead(&cp);
-  float dx = cp.dx, dy = cp.dy;
-  if (dpad) {
-    if (held & KEY_DUP) dy += 150;
-    if (held & KEY_DDOWN) dy -= 150;
-    if (held & KEY_DRIGHT) dx += 150;
-    if (held & KEY_DLEFT) dx -= 150;
-  }
-  if (dx * dx + dy * dy < 45 * 45) return -1;
-  return ((int)lroundf(atan2f(dx, dy) / ((float)M_PI / 4)) + 8) & 7;
+static void walk_send(void *ctx, int x, int y) {
+  (void)ctx;
+  send_walk(x, y);
 }
 
 static void stick_walk(u32 held, bool dpad, u64 now) {
   Ent *me = world_ent(W.me);
-  int s = pad_sector(held, dpad);
   if (!me) return;
-  if (s < 0) {
-    if (U.stick_dir >= 0 && me->next_x != 255) send_walk(me->next_x, me->next_y);
-    U.stick_dir = -1;
-    return;
+  circlePosition cp;
+  hidCircleRead(&cp);
+  unsigned bits = 0;
+  if (dpad) {
+    if (held & KEY_DUP) bits |= WALK_PAD_UP;
+    if (held & KEY_DDOWN) bits |= WALK_PAD_DOWN;
+    if (held & KEY_DLEFT) bits |= WALK_PAD_LEFT;
+    if (held & KEY_DRIGHT) bits |= WALK_PAD_RIGHT;
   }
-  if (s == U.stick_dir && now - U.stick_sent < 350) return;
-  int dx = SCREEN_STEP[s][0], dy = SCREEN_STEP[s][1];
-  int x1 = me->x + dx, y1 = me->y + dy, x2 = x1 + dx, y2 = y1 + dy, tx = -1, ty = -1;
-  if (passable(x1, y1, false) && passable(x2, y2, true)) { tx = x2; ty = y2; }
-  else if (passable(x1, y1, true)) { tx = x1; ty = y1; }
-  U.stick_dir = s;
-  U.stick_sent = now;
-  if (tx >= 0 && !(tx == U.sent_x && ty == U.sent_y && me->next_x != 255)) {
-    send_walk(tx, ty);
-    U.sent_x = tx; U.sent_y = ty;
-  }
+  // 150/156 keeps the D-pad's old bias over the Circle Pad.
+  WalkPadPos pos = {me->x, me->y, me->next_x, me->next_y};
+  walk_pad_step(&U.walk, cp.dx / 156.0f, cp.dy / 156.0f, bits, &pos, now, walk_pass, walk_send, NULL);
 }
 
 // ---------------------------------------------------------------- Room panel (minimap)
 
 #define MM_Y (HEAD_H + 2)
 #define MM_H (BAR_Y - HEAD_H - 28)
+/* Build Desk view: whole room, or close (about 2x) around an anchor tile that follows the item
+   in steps, so the cached plan is drawn again only when the item nears the edge. */
+/* Touch gesture in the view: none, moving the item, or panning the close view. While panning,
+   the cached picture is only shifted (pan_dx/dy); it is drawn again once, when the stylus lifts. */
+enum { BD_TOUCH_NONE, BD_TOUCH_MOVE, BD_TOUCH_PAN };
+static struct { bool close, chosen, follow; float ax, ay; int gx, gy, touch; float pan_dx, pan_dy, base_dx, base_dy; u64 pan_at; } BDV;
+/* The cache is drawn with a margin around the view, so a pan shows real room at once. */
+#define BD_TEX_X 96
+#define BD_TEX_Y 44
+/** Moves the close view by a screen-pixel pan; the cached picture is drawn again next frame. */
+static void pan_commit(float dx, float dy) {
+  float du = -dx / (U.mm_tile / 2), dv = -dy / (U.mm_tile / 4);
+  BDV.ax = fminf(fmaxf(BDV.ax + (du + dv) / 2, -2), W.w + 1);
+  BDV.ay = fminf(fmaxf(BDV.ay + (dv - du) / 2, -2), W.h + 1);
+  BDV.follow = false;
+}
+void ui_build_reset(void) { BDV.chosen = false; BDV.follow = true; BDV.ax = G.x; BDV.ay = G.y; BDV.touch = BD_TOUCH_NONE; BDV.pan_dx = BDV.pan_dy = 0; }
+void ui_build_zoom(void) { BDV.chosen = true; BDV.close = !BDV.close; BDV.follow = true; BDV.ax = G.x; BDV.ay = G.y; }
+bool ui_build_close(void) { return BDV.close; }
 
 static void minimap_fit(void) {
   int d0 = 1 << 20, d1 = -(1 << 20), s0 = 1 << 20, s1 = -(1 << 20);
@@ -416,15 +521,27 @@ static void minimap_fit(void) {
     if(x1+y1>s1)s1=x1+y1;
   }
   if (d1 < d0) { d0 = d1 = s0 = s1 = 0; }
-  float area_w = 308, area_h = MM_H - 4;
+  bool desk = build_active();
+  float area_w = desk ? 312 : 308, area_h = desk ? BD_MAP_H - 4 : MM_H - 4, area_y = desk ? BD_MAP_Y + 2 : MM_Y + 2;
+  // The Build Desk plan draws walls and furniture above the floor: keep 120 world px of headroom.
+  float headroom = desk ? 120.f / 64 : 0;
   float span_w = (d1 - d0 + 2) / 2.0f, span_h = (s1 - s0 + 2) / 4.0f;
-  U.mm_tile = fminf(area_w / span_w, area_h / span_h);
+  U.mm_tile = fminf(area_w / span_w, area_h / (span_h + headroom));
   if (U.mm_tile > 40) U.mm_tile = 40;
   float half = U.mm_tile / 2, quarter = U.mm_tile / 4;
   float left = (d0 - 1) * half, top = s0 * quarter;
   float w = (d1 - d0 + 2) * half, h = (s1 - s0 + 2) * quarter;
   U.mm_ox = (BOT_W - w) / 2 - left;
-  U.mm_oy = MM_Y + 2 + (area_h - h) / 2 - top;
+  U.mm_oy = area_y + (area_h - h + headroom * U.mm_tile) / 2 - top;
+  if (!desk) return;
+  // Large rooms start close to the item: the whole room would make furniture a few pixels wide.
+  float fit = U.mm_tile;
+  if (!BDV.chosen) { BDV.chosen = true; BDV.close = fit < 22; BDV.ax = G.x; BDV.ay = G.y; }
+  if (!BDV.close) return;
+  U.mm_tile = fminf(fmaxf(fit * 1.7f, 28), 40);
+  // The anchor tile sits a little below the middle: furniture rises above its tiles.
+  U.mm_ox = BOT_W / 2 - (BDV.ax - BDV.ay) * U.mm_tile / 2;
+  U.mm_oy = area_y + area_h * .62f - (BDV.ax + BDV.ay + 1) * U.mm_tile / 4;
 }
 
 static void mm_point(float x, float y, float *sx, float *sy) {
@@ -504,6 +621,10 @@ static C3D_Tex mm_tex;
 static C3D_RenderTarget *mm_target;
 static bool mm_cached, mm_unavailable;
 static u32 mm_key;
+/* Build Desk plan: rendering into the cache texture (sprites allowed) and whether some
+   furniture textures were still loading, so the plan is drawn again a little later. */
+static bool mm_rendering, mm_incomplete;
+static int mm_retry;
 static const Tex3DS_SubTexture mm_sub = {BOT_W, BOT_H, 0.0f, 1.0f, BOT_W / (float)MM_TEX_W, 1.0f - BOT_H / (float)MM_TEX_H};
 
 static void minimap_static(void);
@@ -513,6 +634,7 @@ static u32 minimap_key(void) {
 #define MIX(v) (h = (h ^ (u32)(v)) * 16777619u)
   MIX(W.w); MIX(W.h); MIX(W.door_x); MIX(W.door_y); MIX(U.mm_ox * 64); MIX(U.mm_oy * 64); MIX(U.mm_tile * 64);
   MIX(U.panel == P_ITEM ? U.item : 0);
+  MIX(build_active() ? 1 + G.ignore : 0);
   for (int y = 0; y < W.h; y++) for (int x = 0; x < W.w; x++) MIX(world_tile(x, y) | scene_water_tile(x, y) << 1);
   for (int i = 0; i < MAX_ITEMS; i++) {
     const Item *it = &W.items[i];
@@ -527,7 +649,7 @@ void ui_prerender(void) {
   if (!W.in_room || mm_unavailable) return;
   minimap_fit();
   u32 key = minimap_key();
-  if (mm_cached && key == mm_key) return;
+  if (mm_cached && key == mm_key && !(mm_incomplete && ++mm_retry % 10 == 0)) return;
   if (!mm_target) {
     if (!C3D_TexInitVRAM(&mm_tex, MM_TEX_W, MM_TEX_H, GPU_RGBA8)) { mm_unavailable = true; return; }
     mm_target = C3D_RenderTargetCreateFromTex(&mm_tex, GPU_TEXFACE_2D, 0, -1);
@@ -535,13 +657,55 @@ void ui_prerender(void) {
   }
   C2D_TargetClear(mm_target, C2D_Color32(0, 0, 0, 0));
   C2D_SceneBegin(mm_target);
+  mm_rendering = true;
   minimap_static();
+  mm_rendering = false;
   if (!mm_cached) dbg_log("minimap cached in a %dx%d VRAM texture", MM_TEX_W, MM_TEX_H);
   mm_cached = true;
   mm_key = key;
 }
 
 static void minimap_static(void) {
+  if (build_active() && mm_rendering) {
+    // Build Desk: the room's own wall and floor art and its furniture sprites, at view scale.
+    float k = U.mm_tile / 64;
+    // Into the texture with a margin: screen x 0 → texture x BD_TEX_X, view top → BD_TEX_Y.
+    float keep_ox = U.mm_ox, keep_oy = U.mm_oy;
+    U.mm_ox += BD_TEX_X; U.mm_oy += BD_TEX_Y - BD_MAP_Y;
+    scene_plan_clip(0, MM_TEX_H);
+    gfx_filter(true);
+    int art = scene_draw_plan_room(U.mm_ox, U.mm_oy, k);
+    gfx_filter(false);
+    if (art <= 0) {
+      // No classic background for this room shape (or still repainting): plain floor and walls.
+      u32 fa = sk_rgb(0x989865), fb = sk_rgb(0x9f9f6c);
+      for (int y = 0; y < W.h; y++)
+        for (int x = 0; x < W.w; x++)
+          if (world_tile(x, y)) mm_diamond(x, y, 0.6f, (x + y) % 2 ? fa : fb);
+      float wh = 104 * k;
+      for (int y = 0; y < W.h; y++)
+        for (int x = 0; x < W.w; x++) {
+          if (!world_tile(x, y)) continue;
+          for (int rot = 0; rot < 2; rot++) {
+            if (world_tile(x - (rot == 0), y - (rot == 1))) continue;
+            if (rot == 0 && x == W.door_x + 1 && y == W.door_y) continue;
+            float ax, ay, bx, by;
+            mm_point(x, y, &ax, &ay);
+            mm_point(x + (rot == 1), y + (rot == 0), &bx, &by);
+            u32 c = sk_rgb(rot == 0 ? 0xc3ccd0 : 0xa7b4ba), e = sk_rgb(0x6b7b82);
+            C2D_DrawTriangle(ax, ay, c, bx, by, c, ax, ay - wh, c, 0.5f);
+            C2D_DrawTriangle(bx, by, c, bx, by - wh, c, ax, ay - wh, c, 0.5f);
+            C2D_DrawLine(ax, ay - wh, e, bx, by - wh, e, 1, 0.5f);
+          }
+        }
+    }
+    gfx_filter(true);
+    mm_incomplete = !scene_draw_plan(U.mm_ox, U.mm_oy, k, false, 255) || art < 0;
+    gfx_filter(false);
+    scene_plan_clip(-1e9f, 1e9f);
+    U.mm_ox = keep_ox; U.mm_oy = keep_oy;
+    return;
+  }
   // Background like the room floor, with the original grid.
   u32 floor_a = sk_rgb(0x989865), floor_b = sk_rgb(0x9f9f6c);
   for (int y = 0; y < W.h; y++)
@@ -562,16 +726,7 @@ static void minimap_static(void) {
   }
 }
 
-static void panel_room(u64 now) {
-  minimap_fit();
-  if (mm_cached && mm_key == minimap_key()) C2D_DrawImageAt((C2D_Image){&mm_tex, &mm_sub}, 0, 0, 0.5f, NULL, 1, 1);
-  else minimap_static();
-  if (G.on && !G.wall) {
-    int w, h;
-    def_size(G.def, (u8)G.rot, &w, &h);
-    for (int ty = G.y; ty < G.y + h; ty++)
-      for (int tx = G.x; tx < G.x + w; tx++) mm_diamond(tx, ty, 1.5f, sk_rgba(G.ok ? 0x7bd389 : 0xff6b6b, 220));
-  }
+static void mm_actors(u64 now) {
   pets_sync(now);
   for (int i = 0; i < pets_count(); i++) {
     const Pet *pt = pet_at(i);
@@ -579,6 +734,7 @@ static void panel_room(u64 now) {
     pet_pos(pt, now, &px, &py);
     mm_point(px, py, &sx, &sy);
     sy += U.mm_tile / 4;
+    if (build_active() && (sy < BD_MAP_Y + 4 || sy > BD_MAP_Y + BD_MAP_H - 4)) continue;
     int k = pt->kind < pet_kind_count ? pt->kind : 0;
     C2D_DrawCircleSolid(sx, sy, 0.5f, fmaxf(2.5f, U.mm_tile * .14f) + 1, sk_rgb(0x0d1418));
     C2D_DrawCircleSolid(sx, sy, 0.5f, fmaxf(2.5f, U.mm_tile * .14f), sk_rgb(pet_kinds[k].colors[pt->color % pet_kinds[k].color_count]));
@@ -591,6 +747,7 @@ static void panel_room(u64 now) {
     mm_point(px, py, &sx, &sy);
     sy += U.mm_tile / 4;
     float r = fmaxf(3, U.mm_tile * .2f);
+    if (build_active() && (sy < BD_MAP_Y + r + 2 || sy > BD_MAP_Y + BD_MAP_H - r - 2 || sx < r || sx > BOT_W - r)) continue;
     if (e->id == W.me) C2D_DrawCircleSolid(sx, sy, 0.5f, r + 2.5f, sk_rgb(SK_ACCENT));
     else if (e->id == scene_selected()) C2D_DrawCircleSolid(sx, sy, 0.5f, r + 2.5f, sk_rgb(SK_WHITE));
     C2D_DrawCircleSolid(sx, sy, 0.5f, r + 1, sk_rgb(0x0d1418));
@@ -598,6 +755,19 @@ static void panel_room(u64 now) {
     int dev = e->device ? e->device : (e->flags & FLAG_3DS ? DEVICE_3DS : 0);
     if (dev) device_badge(dev, sx + r - 1, sy - r - 8, 0.6f);
   }
+}
+
+static void panel_room(u64 now) {
+  minimap_fit();
+  if (mm_cached && mm_key == minimap_key()) C2D_DrawImageAt((C2D_Image){&mm_tex, &mm_sub}, 0, 0, 0.5f, NULL, 1, 1);
+  else minimap_static();
+  if (G.on && !G.wall) {
+    int w, h;
+    def_size(G.def, (u8)G.rot, &w, &h);
+    for (int ty = G.y; ty < G.y + h; ty++)
+      for (int tx = G.x; tx < G.x + w; tx++) mm_diamond(tx, ty, 1.5f, sk_rgba(G.ok ? 0x7bd389 : 0xff6b6b, 220));
+  }
+  mm_actors(now);
 
   // Social accounts as quiet text in the bottom corners of the map, only where no floor is drawn
   // (the music and bar strip takes that row in its rooms).
@@ -667,11 +837,27 @@ static void panel_chat(u64 now) {
     float y = sk_list_row_y(i);
     if (y > IN_Y + IN_H) break;
     LogLine *l = &U.log[i];
+    if (l->sep) {
+      // Date row: a thin rule with the date in the middle.
+      float tw = text_width(l->text, 9.5f) + 12, mid = IN_X + IN_W / 2;
+      fill_rect(IN_X + 8, y + 8, IN_W - 16, 1, sk_rgb(0xb9c1c6));
+      fill_round(mid - tw / 2, y + 1, tw, 13, 4, sk_rgb(0xe9edf0));
+      sk_text(l->text, mid, y + 2, 9.5f, SK_DIM, 1, tw);
+      continue;
+    }
+    if (l->name[0] && l->when) {
+      // The time of the message (console clock), only on its first row.
+      char hm[8];
+      time_t t = (time_t)l->when;
+      struct tm *tm = localtime(&t);
+      if (tm) { strftime(hm, sizeof hm, "%H:%M", tm); sk_text(hm, IN_X + 4, y + 2, 9, SK_DIM, 0, CHAT_TIME_W); }
+    }
+    float lx = IN_X + 6 + CHAT_TIME_W;
     char name[32];
     snprintf(name, sizeof name, l->name[0]?"%s:":"%s", l->name);
-    float nw = sk_text(name, IN_X + 6, y + 1, 10.5f, l->color, 0, 110);
-    text_draw(name, IN_X + 6.6f, y + 1, 10.5f, sk_rgb(l->color), 0);
-    sk_text(l->text, IN_X + 10 + nw, y + 1, 10.5f, SK_TEXT, 0, IN_W - 22 - nw);
+    float nw = sk_text(name, lx, y + 1, 10.5f, l->color, 0, 110);
+    text_draw(name, lx + 0.6f, y + 1, 10.5f, sk_rgb(l->color), 0);
+    sk_text(l->text, lx + 4 + nw, y + 1, 10.5f, SK_TEXT, 0, IN_W - 22 - CHAT_TIME_W - nw);
   }
   sk_list_end();
   if (!U.log_n) sk_text(TR("Nobody has spoken yet."), BOT_W / 2, IN_Y + 60, 11, SK_DIM, 1, 0);
@@ -1257,6 +1443,21 @@ static void panel_settings(u64 now) {
     return;
   }
 #endif
+  if(U.badge_picker){
+    if(sk_window(WIN_X,WIN_Y,WIN_W,WIN_H,TR("Console icon colour"))){U.badge_picker=false;return;}
+    sk_content(IN_X,IN_Y,IN_W,IN_H);
+    sk_text(TR("Shown over your character on this console."),IN_X+4,IN_Y+3,9.5f,SK_DIM,0,IN_W-8);
+    int current=badge_style_get();
+    for(int i=0;i<BADGE_STYLE_COUNT;i++){
+      float cw=(IN_W-12)/2,cx=IN_X+4+(i%2)*(cw+4),cy=IN_Y+18+(i/2)*31;
+      if(i==current)fill_round(cx-2,cy-2,cw+4,30,4,sk_rgb(SK_ACCENT));
+      fill_round(cx,cy,32,26,3,sk_rgb(0xdfe6ea));
+      device_badge_styled(DEVICE_3DS,i,cx+4,cy+0.5f,2);
+      if(sk_button(cx+36,cy+4,cw-38,TR(BADGE_STYLE_NAMES[i]),true)){badge_style_set(i);ui_toast(TR("Console icon colour saved."),now);}
+    }
+    if(sk_button(IN_X+4,IN_Y+IN_H-22,IN_W-8,TR("Back"),true)||K.b)U.badge_picker=false;
+    return;
+  }
   if(U.language_picker){
     if(sk_window(WIN_X,WIN_Y,WIN_W,WIN_H,TR("Choose your language"))){U.language_picker=false;return;}
     sk_content(IN_X,IN_Y,IN_W,IN_H);
@@ -1338,8 +1539,9 @@ static void panel_settings(u64 now) {
                     x, y, w, 9.5f, SK_TEXT, 3) + 3;
   // Plain text, like the web's social links but readable on the console (no links).
 #ifdef __3DS__
-  if(sk_button(x,y+2,(w-6)/2,TR("Language"),true))U.language_picker=true;
-  if(sk_button(x+(w+6)/2,y+2,(w-6)/2,"Battery (X)",true)||K.x)U.power_picker=true;
+  if(sk_button(x,y+2,(w-8)/3,TR("Language"),true))U.language_picker=true;
+  if(sk_button(x+(w-8)/3+4,y+2,(w-8)/3,TR("Console icon"),true))U.badge_picker=true;
+  if(sk_button(x+((w-8)/3+4)*2,y+2,(w-8)/3,"Battery (X)",true)||K.x)U.power_picker=true;
 #else
   if(sk_button(x,y+2,w,TR("Language"),true))U.language_picker=true;
 #endif
@@ -1672,6 +1874,8 @@ bool ui_input(u32 down, u32 held, u64 now) {
     if(wired_chest_panel.view==WC_MAIN||wired_chest_panel.view==WC_RESULT)ui_close();else wired_chests_action(WC_BACK);K.b=false;
   } else if(K.b&&U.panel==P_WIRED_SERVICES&&wired_service_panel.view!=WS_LIST){
     wired_services_action(WS_BACK);K.b=false;
+  } else if (K.b && U.panel == P_FRIENDS && friends_back()) {
+    K.b = false;
   } else if (K.b && U.panel == P_SETTINGS && U.power_picker) {
     U.power_picker=false;K.b=false;
   } else if (K.b && U.panel != P_LOOK && U.panel != P_IDENTITY && U.panel != P_ACTIONS && U.panel != P_GAME) {
@@ -1842,10 +2046,20 @@ void ui_draw(u64 now) {
     case P_GOPENGUIN:
       if(sk_window(WIN_X,WIN_Y,WIN_W,WIN_H,"GoPenguin")){ui_open(P_MORE);break;}
       sk_content(IN_X,IN_Y,IN_W,IN_H);
-      sk_paragraph(TR("GoPenguin is available! Explore the island on your computer or phone."),IN_X+6,IN_Y+10,IN_W-12,11,SK_TEXT,4);
-      sk_text("gopenguin.lol",IN_X+IN_W/2,IN_Y+65,16,SK_TEXT,1,IN_W-12);
-      sk_paragraph(TR("Tweebbo stays right here. Your hotel character and belongings are kept."),IN_X+6,IN_Y+95,IN_W-12,10,SK_TEXT,3);
-      if(sk_button(IN_X+6,IN_Y+133,IN_W-12,TR("Back"),true))ui_open(P_MORE);
+      {
+        // Linking uses the GoPenguin web's own restore path with this character's private code;
+        // after that, Tweebbo Club for life and GoPenguin membership are shared by the servers.
+        float y=IN_Y+6;
+        y+=sk_paragraph(TR("GoPenguin is available! Explore the island on your computer or phone."),IN_X+6,y,IN_W-12,10,SK_TEXT,2)+2;
+        sk_text("gopenguin.lol",IN_X+IN_W/2,y,14,SK_TEXT,1,IN_W-12);y+=20;
+        y+=sk_paragraph(TR("To link this character, open gopenguin.lol, then Manage account > Use another character > Enter an access code, and type your character code."),IN_X+6,y,IN_W-12,9,SK_TEXT,4)+2;
+        sk_paragraph(TR("Tweebbo Club for life and GoPenguin membership are then shared."),IN_X+6,y,IN_W-12,9,SK_GO,2);
+      }
+      {
+        float half=(IN_W-16)/2;
+        if(sk_button(IN_X+6,IN_Y+133,half,TR("Character code"),true))ui_open(P_IDENTITY);
+        if(sk_button(IN_X+10+half,IN_Y+133,half,TR("Back"),true))ui_open(P_MORE);
+      }
       break;
     case P_LOOK: panel_look(now); break;
     case P_ITEM: item_draw(now); break;
@@ -1860,7 +2074,7 @@ void ui_draw(u64 now) {
     default: panel_room(now); break;
   }
   header();
-  toolbar();
+  if (!build_active()) toolbar();  // the Build Desk draws its own action bar there
   if (now < U.toast_until) {
     if (text_width(U.toast, 10.5f) <= BOT_W - 24) {
       float w = text_width(U.toast, 10.5f) + 16;
@@ -1887,3 +2101,136 @@ u32 ui_item_id(void) { return U.item; }
 void ui_chat(u32 eid,const char *text){ui_chat_styled(eid,text,0);}
 
 bool ui_wired_visual_focus(bool user,u32 id){return user?(U.panel==P_ENT&&U.ent==id):(U.panel==P_ITEM&&U.item==id);}
+
+// ---------------------------------------------------------------- Build Desk map
+
+static void mm_edge(float ax, float ay, float bx, float by, float width, u32 c) {
+  float sx0, sy0, sx1, sy1;
+  mm_point(ax, ay, &sx0, &sy0);
+  mm_point(bx, by, &sx1, &sy1);
+  C2D_DrawLine(sx0, sy0, c, sx1, sy1, c, width, 0.5f);
+}
+
+void ui_build_map(u64 now) {
+  const float top = BD_MAP_Y, bottom = BD_MAP_Y + BD_MAP_H;
+  fill_rect(0, top, BOT_W, BD_MAP_H, sk_rgb(0x0e171c));
+  minimap_fit();
+  // The cached view (room art + furniture, drawn once per change) is shown only inside the view
+  // rows, so a close view never spills under the strip or the action bar.
+  float dx = BDV.touch == BD_TOUCH_PAN ? BDV.pan_dx : 0, dy = BDV.touch == BD_TOUCH_PAN ? BDV.pan_dy : 0;
+  if (mm_cached && mm_key == minimap_key()) {
+    // The part of the texture under the view, shifted by a pan in progress.
+    float tx0 = fmaxf(BD_TEX_X - dx, 0), tx1 = fminf(BD_TEX_X - dx + BOT_W, MM_TEX_W);
+    float ty0 = fmaxf(BD_TEX_Y - dy, 0), ty1 = fminf(BD_TEX_Y - dy + BD_MAP_H, MM_TEX_H);
+    if (tx1 > tx0 && ty1 > ty0) {
+      const Tex3DS_SubTexture sub = {(u16)(tx1 - tx0), (u16)(ty1 - ty0), tx0 / MM_TEX_W, 1.0f - ty0 / MM_TEX_H, tx1 / MM_TEX_W, 1.0f - ty1 / MM_TEX_H};
+      C2D_DrawImageAt((C2D_Image){&mm_tex, &sub}, tx0 - (BD_TEX_X - dx), top + ty0 - (BD_TEX_Y - dy), 0.5f, NULL, 1, 1);
+    }
+  }
+  U.mm_ox += dx; U.mm_oy += dy;
+  u32 ok = G.ok ? 0x7bd389 : 0xff6b6b;
+  float pulse = .5f + .5f * sinf((float)(now % 1200) / 1200.f * 6.2832f);
+  if (!G.wall) {
+    int w, h;
+    def_size(G.def, (u8)G.rot, &w, &h);
+    for (int ty = G.y; ty < G.y + h; ty++)
+      for (int tx = G.x; tx < G.x + w; tx++) mm_diamond(tx, ty, 0.8f, sk_rgba(ok, (u8)(110 + 70 * pulse)));
+  } else if (G.rot % 2 == 0) mm_edge(G.x, G.y, G.x, G.y + 1, fmaxf(2, U.mm_tile * .12f), sk_rgb(ok));
+  else mm_edge(G.x, G.y, G.x + 1, G.y, fmaxf(2, U.mm_tile * .12f), sk_rgb(ok));
+  mm_actors(now);
+  // The item itself, from the game's own sprites, see-through over the room.
+  if (mm_cached) { gfx_filter(true); scene_draw_plan(U.mm_ox, U.mm_oy, U.mm_tile / 64, true, 200); gfx_filter(false); }
+  {
+    // A small bouncing marker above it, so it stands out from the room's own furniture.
+    float mx, my;
+    mm_point(G.x + .5f, G.y + .5f, &mx, &my);
+    my -= (G.wall ? G.z + 40 : 70) * U.mm_tile / 64 + 4 + 3 * pulse;
+    if (my > top + 22) {
+      C2D_DrawTriangle(mx - 6, my - 7, sk_rgb(0x000000), mx + 6, my - 7, sk_rgb(0x000000), mx, my + 1, sk_rgb(0x000000), 0.5f);
+      C2D_DrawTriangle(mx - 4, my - 6, sk_rgb(SK_ACCENT), mx + 4, my - 6, sk_rgb(SK_ACCENT), mx, my - 1, sk_rgb(SK_ACCENT), 0.5f);
+    }
+  }
+  // What the top screen shows: a thin white rectangle, clipped to the view.
+  {
+    float x0, y0, x1, y1, k = U.mm_tile / 64;
+    scene_view_rect(&x0, &y0, &x1, &y1);
+    x0 = U.mm_ox + x0 * k; x1 = U.mm_ox + x1 * k; y0 = U.mm_oy + y0 * k; y1 = U.mm_oy + y1 * k;
+    x0 = fmaxf(x0, 1); x1 = fminf(x1, BOT_W - 1); y0 = fmaxf(y0, top + 1); y1 = fminf(y1, bottom - 1);
+    u32 c = sk_rgba(0xffffff, 150);
+    if (x1 > x0 && y1 > y0) {
+      fill_rect(x0, y0, x1 - x0, 1, c); fill_rect(x0, y1 - 1, x1 - x0, 1, c);
+      fill_rect(x0, y0, 1, y1 - y0, c); fill_rect(x1 - 1, y0, 1, y1 - y0, c);
+    }
+  }
+  // Whether it fits, on a shaded line at the top of the view.
+  const char *state = build_state_text();
+  fill_rect(0, top, BOT_W, 15, sk_rgba(0x000000, 150));
+  sk_text(state, 6, top + 1, 10, G.ok ? 0x9be3a6 : 0xffa79c, 0, BOT_W - 12);
+  char count[64];
+  fill_rect(0, bottom - 13, BOT_W, 13, sk_rgba(0x000000, 120));
+  if (W.items_hidden) {
+    snprintf(count, sizeof count, TR("Showing %lu of %lu items"), (unsigned long)(W.items_total - W.items_hidden), (unsigned long)W.items_total);
+    sk_text(count, BOT_W - 6, bottom - 12, 9, 0xffb4a8, 2, 180);
+  } else {
+    int used = 0;
+    for (int i = 0; i < MAX_ITEMS; i++) used += W.items[i].used;
+    snprintf(count, sizeof count, "%d / %d", used, MAX_ITEMS);
+    sk_text(count, BOT_W - 6, bottom - 12, 9, 0x9aa7ad, 2, 120);
+  }
+  sk_text(BDV.close ? TR("Drag to look around · drag the item to move it") : TR("Drag on the room to move it"), 6, bottom - 12, 9, 0xc9d3d8, 0, 255);
+  // Touch. Whole room: a drag moves the item under the stylus. Close view: a drag that starts on
+  // the item moves it, one that starts elsewhere pans the view. A tap always moves the item there.
+  bool in_view = T.y0 >= top + 15 && T.y0 < bottom - 13;
+  static int drag_tile = -1;
+  if (T.tap && in_view) {
+    BDV.touch = BD_TOUCH_MOVE;
+    if (BDV.close) {
+      float gx, gy, r = fmaxf(20, U.mm_tile * .9f);
+      mm_point(G.x + .5f, G.y + .5f, &gx, &gy);
+      bool on_item = fabsf(T.x0 - gx) < r && T.y0 > gy - fmaxf(30, U.mm_tile * 1.4f) && T.y0 < gy + fmaxf(12, U.mm_tile * .4f);
+      if (!on_item) BDV.touch = BD_TOUCH_PAN;
+    }
+    BDV.pan_dx = BDV.pan_dy = BDV.base_dx = BDV.base_dy = 0;
+  }
+  if (BDV.touch != BD_TOUCH_NONE) build_touch_busy();
+  if (BDV.touch == BD_TOUCH_PAN) {
+    if (T.held && T.dragging) {
+      BDV.pan_dx = (float)(T.x - T.x0) - BDV.base_dx; BDV.pan_dy = (float)(T.y - T.y0) - BDV.base_dy;
+      // Past the margin of the cached picture: redraw it under the stylus, at most every 300 ms.
+      if ((fabsf(BDV.pan_dx) > BD_TEX_X - 16 || fabsf(BDV.pan_dy) > BD_TEX_Y - 8) && now - BDV.pan_at >= 300) {
+        pan_commit(BDV.pan_dx, BDV.pan_dy);
+        BDV.base_dx += BDV.pan_dx; BDV.base_dy += BDV.pan_dy;
+        BDV.pan_dx = BDV.pan_dy = 0;
+        BDV.pan_at = now;
+      }
+    }
+    if (T.released) {
+      // A tap: move the item there, as in the whole-room view.
+      float u = (T.x - U.mm_ox) / (U.mm_tile / 2), v = (T.y - U.mm_oy) / (U.mm_tile / 4);
+      build_tap_point((u + v) / 2, (v - u) / 2);
+      BDV.touch = BD_TOUCH_NONE;
+    } else if (!T.held) {
+      // The stylus lifted after a pan: keep the new view (one redraw of the cached picture).
+      pan_commit(BDV.pan_dx, BDV.pan_dy);
+      BDV.touch = BD_TOUCH_NONE;
+      BDV.pan_dx = BDV.pan_dy = 0;
+      build_touch_busy();
+    }
+  } else if (BDV.touch == BD_TOUCH_MOVE) {
+    if (T.held || T.released) {
+      float u = (T.x - U.mm_ox) / (U.mm_tile / 2), v = (T.y - U.mm_oy) / (U.mm_tile / 4);
+      float fx = (u + v) / 2 - .5f, fy = (v - u) / 2 - .5f;
+      int tile = (int)floorf(fx * 2) * 4096 + (int)floorf(fy * 2);
+      if (tile != drag_tile || T.released) { drag_tile = tile; build_tap_point(fx + .5f, fy + .5f); }
+    }
+    if (!T.held) { BDV.touch = BD_TOUCH_NONE; drag_tile = -1; }
+  }
+  // Close view: follow the item in steps once it nears the edge (never while touching). After a
+  // pan the view stays where it was put until the item moves again.
+  if (G.x != BDV.gx || G.y != BDV.gy) { BDV.gx = G.x; BDV.gy = G.y; BDV.follow = true; }
+  if (BDV.close && BDV.follow && !T.held) {
+    float gx, gy;
+    mm_point(G.x + .5f, G.y + .5f, &gx, &gy);
+    if (gx < 56 || gx > BOT_W - 56 || gy < top + 40 || gy > bottom - 24) { BDV.ax = G.x; BDV.ay = G.y; }
+  }
+}

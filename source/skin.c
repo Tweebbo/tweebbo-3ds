@@ -161,7 +161,7 @@ float sk_text(const char *s, float x, float y, float size, u32 rgb, int align, f
   return text_draw(buf, x, y, size, sk_rgb(rgb), align);
 }
 
-static int paragraph(const char *s, int offset, float x, float y, float w, float size, u32 rgb, int max_lines, int *lines) {
+static int paragraph_ex(const char *s, int offset, float x, float y, float w, float size, u32 rgb, int max_lines, int *lines, bool draw, float *widest) {
   char line[256];
   int length = (int)strlen(s);
   if (offset < 0) offset = 0;
@@ -186,13 +186,25 @@ static int paragraph(const char *s, int offset, float x, float y, float w, float
       while (p[take] && ((u8)p[take] & 0xc0) == 0x80) take++;
     }
     memcpy(line, p, (size_t)take); line[take] = 0;
-    text_draw(line, x, y + *lines * ceilf(size * 1.3f), size, sk_rgb(rgb), 0);
+    if (widest) { float lw = text_width(line, size); if (lw > *widest) *widest = lw; }
+    if (draw) text_draw(line, x, y + *lines * ceilf(size * 1.3f), size, sk_rgb(rgb), 0);
     (*lines)++;
     p += take;
     while (*p == ' ') p++;
     if (*p == '\n') p++;
   }
   return (int)(p - s);
+}
+
+static int paragraph(const char *s, int offset, float x, float y, float w, float size, u32 rgb, int max_lines, int *lines) {
+  return paragraph_ex(s, offset, x, y, w, size, rgb, max_lines, lines, true, NULL);
+}
+
+int sk_measure(const char *s, float w, float size, int max_lines, float *widest) {
+  int lines = 0;
+  if (widest) *widest = 0;
+  paragraph_ex(s, 0, 0, 0, w, size, 0, max_lines, &lines, false, widest);
+  return lines;
 }
 
 int sk_paragraph_page(const char *s, int offset, float x, float y, float w, float size, u32 rgb, int max_lines) {
@@ -225,6 +237,9 @@ static void scissor_off(void) {
   C2D_Flush();
   C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
 }
+
+void sk_clip(float x, float y, float w, float h) { scissor(x, y, w, h); }
+void sk_clip_off(void) { scissor_off(); }
 
 int sk_list_begin(ListState *ls, float x, float y, float w, float h, int n, float row_h) {
   L.ls = ls; L.x = x; L.y = y; L.w = w; L.h = h; L.n = n; L.row_h = row_h; L.content = n * row_h;

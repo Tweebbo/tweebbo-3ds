@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <math.h>
 #include "gfx.h"
 #include "net.h"
 #include "ui_int.h"
@@ -17,8 +19,9 @@
 #define MAX_CONTACTS 64
 #define MAX_MESSAGES 100
 
-typedef struct { u32 id; char name[24], room[48], mission[204]; u64 look; int unread; } Contact;
-typedef struct { u32 id, sender; char text[2004]; } Message;
+typedef struct { u32 id; char name[24], room[48], mission[204], last[84]; u64 look; int unread; bool last_mine; s64 last_at; } Contact;
+/* lines/widest: cached bubble layout (0 = not measured yet). */
+typedef struct { u32 id, sender; s64 created; int lines; float widest; char text[2004]; } Message;
 
 static struct {
   Contact friends[MAX_CONTACTS], incoming[MAX_CONTACTS], outgoing[MAX_CONTACTS], blocked[MAX_CONTACTS], results[MAX_CONTACTS];
@@ -27,11 +30,15 @@ static struct {
   u32 peer;  /* open conversation */
   Message msgs[MAX_MESSAGES];
   int nm, message_page, text_offset;
-  int job, msg_job, act_job, search_job;
+  int job, msg_job, act_job, search_job, read_job;
+  u32 read_peer, read_through;  /* newest message already marked read */
   u64 next_poll;
   bool loaded, push, sent;
   ListState list, chat;
   char query[48], status[96], mission[204];
+  float scroll, content;  /* chat thread, pixels */
+  bool stick, menu;       /* follow the newest message; ⋯ menu open */
+  s64 tz;                 /* console clock minus server UTC, seconds */
 } S;
 
 bool friends_is_blocked(u32 guest) {
@@ -51,6 +58,19 @@ static int unread_messages(void) {
   return n;
 }
 
+/** Native fonts have no emoji: drop 4-byte UTF-8 sequences, joiners and variation selectors. */
+static void strip_emoji(char *s) {
+  char *w = s;
+  for (const unsigned char *r = (const unsigned char *)s; *r;) {
+    if (*r >= 0xf0 && *r <= 0xf4) { r++; while ((*r & 0xc0) == 0x80) r++; continue; }
+    if (r[0] == 0xef && r[1] == 0xb8 && r[2] == 0x8f) { r += 3; continue; }
+    if (r[0] == 0xe2 && r[1] == 0x80 && r[2] == 0x8d) { r += 3; continue; }
+    *w++ = (char)*r++;
+  }
+  while (w > s && w[-1] == ' ') w--;
+  *w = 0;
+}
+
 static int parse_contacts(json_t *arr, Contact *out) {
   int n = 0;
   size_t i;
@@ -65,6 +85,13 @@ static int parse_contacts(json_t *arr, Contact *out) {
     c->unread = (int)json_integer_value(json_object_get(v, "unread"));
     snprintf(c->name, sizeof c->name, "%s", json_string_value(json_object_get(v, "name")) ?: "?");
     snprintf(c->room, sizeof c->room, "%s", json_string_value(json_object_get(v, "room")) ?: "");
+    json_t *last = json_object_get(v, "last");
+    if (json_is_object(last)) {
+      snprintf(c->last, sizeof c->last, "%s", json_string_value(json_object_get(last, "text")) ?: "");
+      strip_emoji(c->last);
+      c->last_mine = (u32)json_integer_value(json_object_get(last, "sender")) == W.guest_id;
+      c->last_at = (s64)json_integer_value(json_object_get(last, "created"));
+    }
   }
   return n;
 }
@@ -84,10 +111,21 @@ void friends_poll(u64 now) {
     json_t *j = r.body && r.status == 200 ? json_loads(r.body, 0, &err) : NULL;
     if (j) {
       S.nf = parse_contacts(json_object_get(j, "friends"), S.friends);
+      // Chats with unread messages first, then the newest conversation (as in the browser).
+      for (int a = 1; a < S.nf; a++)
+        for (int b = a; b > 0; b--) {
+          Contact *p = &S.friends[b - 1], *q = &S.friends[b];
+          bool swap = (q->unread > 0) > (p->unread > 0) || ((q->unread > 0) == (p->unread > 0) && q->last_at > p->last_at);
+          if (!swap) break;
+          Contact tmp = *p; *p = *q; *q = tmp;
+        }
       S.ni = parse_contacts(json_object_get(j, "incoming"), S.incoming);
       S.no = parse_contacts(json_object_get(j, "outgoing"), S.outgoing);
       S.nb = parse_contacts(json_object_get(j, "blocked"), S.blocked);
       snprintf(S.mission,sizeof S.mission,"%s",json_string_value(json_object_get(json_object_get(j,"self"),"mission"))?:"");
+      // The console clock is local time counted as UTC; the difference to the server is the time zone.
+      s64 server = (s64)json_integer_value(json_object_get(j, "now"));
+      if (server > 0) S.tz = (s64)llround((double)((s64)time(NULL) - server) / 900.0) * 900;
       S.loaded = true;
       json_decref(j);
     }
@@ -101,8 +139,7 @@ void friends_poll(u64 now) {
     json_error_t err;
     json_t *j = r.body && r.status == 200 ? json_loads(r.body, 0, &err) : NULL;
     if (j) {
-      u32 selected=S.nm?S.msgs[S.nm-1-S.message_page].id:0;
-      bool reading=S.message_page || S.text_offset;
+      u32 previous = S.nm ? S.msgs[S.nm - 1].id : 0;
       S.nm = 0;
       u32 last = 0;
       size_t i;
@@ -113,19 +150,29 @@ void friends_poll(u64 now) {
         m->id = (u32)json_integer_value(json_object_get(v, "id"));
         m->sender = (u32)json_integer_value(json_object_get(v, "sender"));
         snprintf(m->text, sizeof m->text, "%s", json_string_value(json_object_get(v, "text")) ?: "");
+        strip_emoji(m->text);
+        m->created = (s64)json_integer_value(json_object_get(v, "created"));
+        m->lines = 0;
         last = m->id;
       }
-      if(reading){for(int i=0;i<S.nm;i++)if(S.msgs[i].id==selected){S.message_page=S.nm-1-i;break;}}
-      if(S.message_page>=S.nm){S.message_page=S.nm?S.nm-1:0;S.text_offset=0;}
+      // New messages scroll into view when the thread was already at the bottom.
+      if (last != previous && S.scroll >= S.content - 2) S.stick = true;
       // Marks seen messages as read (affects the receiver only).
-      if (last && S.peer) {
+      // Only newer messages are marked, and the reply is collected: an uncollected request
+      // kept one of the eight HTTP slots forever, and a long chat used them all up.
+      if (last && S.peer && !S.read_job && (S.read_peer != S.peer || last > S.read_through)) {
         char body[96];
         snprintf(body, sizeof body, "{\"action\":\"read\",\"peer\":%u,\"through\":%u}", (unsigned)S.peer, (unsigned)last);
-        int job = net_http("POST", "/api/social", body, true);
-        (void)job;
+        S.read_job = net_http("POST", "/api/social", body, true);
+        if (S.read_job) { S.read_peer = S.peer; S.read_through = last; }
       }
       json_decref(j);
     }
+    free(r.body);
+  }
+  if (S.read_job && net_http_result(S.read_job, &r)) {
+    S.read_job = 0;
+    if (r.status != 200) S.read_through = 0;  /* try again with the next load */
     free(r.body);
   }
   if (S.act_job && net_http_result(S.act_job, &r)) {
@@ -207,34 +254,136 @@ static void message_done(const char *text, void *ctx) {
   S.next_poll = now_ms() + 400;
 }
 
+#define CH_YEL 0xffcb00
+#define CH_INK 0x1d1400
+#define CH_PAPER 0xfffdf3
+#define CH_LINE 0xf1e3a6
+#define CH_DIM 0x7a6a3a
+
+static void local_time(s64 utc, struct tm *out) {
+  time_t t = (time_t)(utc + S.tz);
+  struct tm *g = gmtime(&t);
+  if (g) *out = *g; else memset(out, 0, sizeof *out);
+}
+static int day_key(s64 utc) { struct tm tm; local_time(utc, &tm); return (tm.tm_year + 1900) * 1000 + tm.tm_yday; }
+/** "14:05" today, "Tue" this week, "12/11" before (the list); always "14:05" in the thread. */
+static void when(s64 utc, bool time_only, char *out, size_t n) {
+  struct tm tm; local_time(utc, &tm);
+  s64 today = day_key((s64)time(NULL) - S.tz), day = day_key(utc);
+  if (time_only || day == today) { strftime(out, n, "%H:%M", &tm); return; }
+  if (day == day_key((s64)time(NULL) - S.tz - 86400)) { snprintf(out, n, "%s", TR("Yesterday")); return; }
+  snprintf(out, n, "%d/%d", tm.tm_mday, tm.tm_mon + 1);
+}
+static void day_label(s64 utc, char *out, size_t n) {
+  s64 now = (s64)time(NULL) - S.tz;
+  int d = day_key(utc);
+  if (d == day_key(now)) snprintf(out, n, "%s", TR("Today"));
+  else if (d == day_key(now - 86400)) snprintf(out, n, "%s", TR("Yesterday"));
+  else { struct tm tm; local_time(utc, &tm); snprintf(out, n, "%d/%d/%d", tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900); }
+}
+/** A yellow round button with a black ring (back, more). */
+static bool round_button(float cx, float cy, const char *label) {
+  C2D_DrawCircleSolid(cx, cy, 0.5f, 10, sk_rgb(CH_INK));
+  C2D_DrawCircleSolid(cx, cy, 0.5f, 8.5f, sk_rgb(CH_YEL));
+  text_draw(label, cx, cy - 7, 11, sk_rgb(CH_INK), 1);
+  return sk_hit(cx - 11, cy - 11, 22, 22);
+}
+static void bubble(float x, float y, float w, float h, bool mine) {
+  fill_round(x - 1, y - 1, w + 2, h + 2, 6, sk_rgb(CH_INK));
+  fill_round(x, y, w, h, 5, sk_rgb(mine ? CH_YEL : SK_WHITE));
+}
+static void open_writer(void) { osk_open(TR("Message"), NULL, 500, message_done, NULL); }
+
 static void conversation(u64 now) {
   Contact *c = find(S.friends, S.nf, S.peer);
   if (!c) { S.peer = 0; return; }
-  float x = IN_X + 4, w = IN_W - 8;
-  sk_head(c->look, x + 10, IN_Y + 12);
-  sk_text(c->name, x + 26, IN_Y + 3, 11.5f, SK_TEXT, 0, 150);
-  sk_text(c->room[0] ? TR("Online") : TR("Offline"), x + 26, IN_Y + 16, 9, c->room[0] ? SK_GO : SK_DIM, 0, 100);
-  if (sk_button(x + w - 50, IN_Y + 3, 50, TR("Back"), true)) { S.peer = 0; return; }
-  if (c->room[0] && sk_button(x + w - 128, IN_Y + 3, 74, TR("Visit room"), strcmp(c->room, public_slug(W.slug)) != 0)) {
-    net_goto(c->room, "");
-    ui_close();
-    return;
+  const float x = IN_X, w = IN_W;
+  // Header: back, face, name and presence, Visit room, more.
+  fill_rect(x, IN_Y, w, IN_H, sk_rgb(SK_WHITE));
+  if (round_button(x + 13, IN_Y + 13, "<")) { S.peer = 0; S.menu = false; return; }
+  sk_head(c->look, x + 37, IN_Y + 13);
+  sk_text(c->name, x + 58, IN_Y + 1, 11, CH_INK, 0, 114);
+  sk_text(c->room[0] ? TR("Online") : TR("Offline"), x + 58, IN_Y + 13, 8, c->room[0] ? SK_GO : CH_DIM, 0, 100);
+  if (c->room[0] && sk_go(x + w - 106, IN_Y + 4, 72, 17, TR("Visit room"), strcmp(c->room, public_slug(W.slug)) != 0)) { net_goto(c->room, ""); ui_close(); return; }
+  if (round_button(x + w - 14, IN_Y + 13, "...")) S.menu = !S.menu;
+  fill_rect(x, IN_Y + 26, w, 2, sk_rgb(CH_YEL));
+  float ty = IN_Y + 28, th = IN_H - 28 - 25, tx = x, tw = w;
+  if (S.menu) {
+    fill_rect(tx, ty, tw, 22, sk_rgb(CH_PAPER));
+    if (sk_button(tx + tw - 154, ty + 2, 86, TR("Remove friend"), !S.act_job)) { friends_act("remove", c->id, ""); S.peer = 0; S.menu = false; return; }
+    if (sk_button(tx + tw - 64, ty + 2, 60, TR("Ignore"), !S.act_job)) { friends_act("block", c->id, ""); S.peer = 0; S.menu = false; return; }
+    ty += 22; th -= 22;
   }
-  sk_paragraph(c->mission,IN_X+6,IN_Y+29,IN_W-12,9,SK_DIM,2);
-  Message *m=S.nm?&S.msgs[S.nm-1-S.message_page]:NULL;
-  sk_text(m?(m->sender==W.guest_id?W.name:c->name):S.msg_job?TR("Loading…"):TR("No messages yet."),IN_X+6,IN_Y+54,10,SK_TEXT,0,IN_W-12);
-  if(m && S.text_offset>(int)strlen(m->text))S.text_offset=0;
-  int next=m?sk_paragraph_page(m->text,S.text_offset,IN_X+6,IN_Y+70,IN_W-12,10,SK_TEXT,3):0;
-  float by=IN_Y+IN_H-44;
-  if(S.text_offset && (sk_button(IN_X+4,by,110,TR("Start (Up)"),true)||K.up))S.text_offset=0;
-  if(m && next<(int)strlen(m->text) && (sk_button(IN_X+IN_W-114,by,110,TR("More (Down)"),true)||K.dn))S.text_offset=next;
-  by=IN_Y+IN_H-21;
-  if(sk_button(IN_X+4,by,90,TR("Older"),S.message_page+1<S.nm)||K.left){if(S.message_page+1<S.nm){S.message_page++;S.text_offset=0;}}
-  if(sk_button(IN_X+98,by,90,TR("Newer"),S.message_page>0)||K.right){if(S.message_page>0){S.message_page--;S.text_offset=0;}}
-  if(sk_button(IN_X+IN_W-96,by,92,TR("Write (A)"),!S.act_job)||(K.a&&!S.act_job))osk_open(TR("Message"),NULL,500,message_done,NULL);
+  // Thread: day separators, grouped bubbles (yours yellow on the right), the friend's face, times.
+  fill_rect(tx, ty, tw, th, sk_rgb(CH_PAPER));
+  bool inside = T.x0 >= tx && T.x0 < tx + tw && T.y0 >= ty && T.y0 < ty + th;
+  if (T.held && T.dragging && inside) { S.scroll -= (float)T.dy; S.stick = false; }
+  if (K.up) { S.scroll -= 24; S.stick = false; }
+  if (K.dn) S.scroll += 24;
+  float max = S.content - th;
+  if (S.stick || S.scroll > max) S.scroll = max;
+  if (S.scroll < 0) S.scroll = 0;
+  if (S.scroll >= max - 2) S.stick = true;
+  sk_clip(tx, ty, tw, th);
+  const float size = 10, line = ceilf(size * 1.3f), maxw = floorf(tw * 0.68f);
+  float y = ty + 5 - S.scroll;
+  int prev_day = 0;
+  if (!S.nm) {
+    sk_head(c->look, tx + tw / 2, ty + th / 2 - 14);
+    char hi[96]; snprintf(hi, sizeof hi, TR("No messages yet. Say hi to %s!"), c->name);
+    sk_text(S.msg_job ? TR("Loading…") : hi, tx + tw / 2, ty + th / 2 + 6, 9.5f, CH_DIM, 1, tw - 10);
+  }
+  for (int i = 0; i < S.nm; i++) {
+    Message *m = &S.msgs[i];
+    bool mine = m->sender == W.guest_id;
+    int day = day_key(m->created);
+    if (day != prev_day) {
+      char label[32]; day_label(m->created, label, sizeof label);
+      float lw = text_width(label, 8) + 12;
+      if (y + 14 > ty && y < ty + th) { fill_round(tx + (tw - lw) / 2 - 1, y - 1, lw + 2, 14, 6, sk_rgb(CH_INK)); fill_round(tx + (tw - lw) / 2, y, lw, 12, 5, sk_rgb(CH_YEL)); text_draw(label, tx + tw / 2, y + 1, 8, sk_rgb(CH_INK), 1); }
+      y += 18;
+    }
+    bool start = i == 0 || day != prev_day || S.msgs[i - 1].sender != m->sender || m->created - S.msgs[i - 1].created > 300;
+    if (start && i) y += 3;
+    prev_day = day;
+    if (!m->lines) m->lines = sk_measure(m->text, maxw - 12, size, 60, &m->widest);
+    float bw = fminf(maxw, m->widest + 12), bh = m->lines * line + 6;
+    float bx = mine ? tx + tw - 8 - bw : tx + 30;
+    if (y + bh > ty && y < ty + th) { bubble(bx, y, bw, bh, mine); sk_paragraph(m->text, bx + 6, y + 3, maxw - 11, size, CH_INK, 60); }
+    y += bh;
+    bool end = i == S.nm - 1 || S.msgs[i + 1].sender != m->sender || S.msgs[i + 1].created - m->created > 300 || day_key(S.msgs[i + 1].created) != day;
+    if (end) {
+      if (!mine && y - 10 > ty && y - 30 < ty + th) sk_head(c->look, tx + 15, y - 10);
+      char hm[16]; when(m->created, true, hm, sizeof hm);
+      if (y + 11 > ty && y < ty + th) sk_text(hm, mine ? bx + bw : bx + 2, y + 1, 7.5f, CH_DIM, mine ? 2 : 0, 60);
+      y += 11;
+    } else y += 2;
+  }
+  S.content = y + S.scroll - ty + 4;
+  sk_clip_off();
+  if (S.content > th) {
+    float track = th - 4, thumb = fmaxf(14, track * th / S.content), at = max > 0 ? S.scroll / max : 0;
+    fill_round(tx + tw - 4, ty + 2, 3, track, 1, sk_rgba(0x000000, 30));
+    fill_round(tx + tw - 4, ty + 2 + (track - thumb) * at, 3, thumb, 1, sk_rgba(CH_INK, 150));
+  }
+  // Composer: tap the field, Send or A to write (the system keyboard).
+  float by = IN_Y + IN_H - 23;
+  fill_rect(x, by - 2, w, 2, sk_rgb(CH_YEL));
+  fill_round(x + 3, by + 1, w - 70, 19, 9, sk_rgb(CH_INK));
+  fill_round(x + 4, by + 2, w - 72, 17, 8, sk_rgb(SK_WHITE));
+  char hint[64]; snprintf(hint, sizeof hint, TR("Message %s…"), c->name);
+  sk_text(hint, x + 12, by + 5, 9.5f, 0x9a9a9a, 0, w - 90);
+  bool field = sk_hit(x + 3, by + 1, w - 70, 19);
+  fill_round(x + w - 63, by + 1, 60, 19, 9, sk_rgb(CH_INK));
+  fill_round(x + w - 62, by + 2, 58, 17, 8, sk_rgb(S.act_job ? 0xe8d48a : CH_YEL));
+  text_draw(TR("Send"), x + w - 33, by + 4, 10, sk_rgb(CH_INK), 1);
+  bool send = sk_hit(x + w - 63, by + 1, 60, 19);
+  if (!S.act_job && (field || send || K.a)) { S.stick = true; open_writer(); }
   static u64 refreshed;
   if (now - refreshed > 3000) { refreshed = now; load_messages(); }
 }
+
+bool friends_back(void) { if (!S.peer) return false; S.peer = 0; S.menu = false; return true; }
 
 static void mission_done(const char *text,void *ctx) {
   (void)ctx;if(S.act_job)return;
@@ -270,7 +419,7 @@ void friends_draw(u64 now) {
     if(sk_button(IN_X+8,IN_Y+IN_H-27,IN_W-16,TR("Edit mission (A)"),!S.act_job) || (K.a&&!S.act_job))osk_open(TR("Mission (up to 50 characters)"),S.mission,50,mission_done,NULL);
     return;
   }
-  const float row = 24;
+  const float row = S.view == 0 ? 30 : 24;
   if (S.view == 2) {
     if (sk_field(IN_X + 4, ly, IN_W - 72, S.query, TR("Player name")) || sk_button(IN_X + IN_W - 64, ly, 60, TR("Search"), true) || K.x) {
       osk_open(TR("Search for a player"), S.query, 40, search_done, NULL);
@@ -290,22 +439,38 @@ void friends_draw(u64 now) {
     bool outgoing = S.view == 1 && i >= S.ni;
     Contact *c = outgoing ? &S.outgoing[i - S.ni] : &list[i];
     bool focus = S.list.focus == i;
+    if (S.view == 0) {
+      // Chat list: face with presence, name, time, newest line and unread count; the row opens the chat.
+      fill_rect(IN_X + 2, y, IN_W - 4, row - 1, sk_rgb(focus ? 0xffe680 : c->unread ? 0xfff6cc : SK_WHITE));
+      fill_rect(IN_X + 6, y + row - 1, IN_W - 12, 1, sk_rgb(CH_LINE));
+      C2D_DrawCircleSolid(IN_X + 16, y + 15, 0.5f, 12, sk_rgb(CH_INK));
+      C2D_DrawCircleSolid(IN_X + 16, y + 15, 0.5f, 11, sk_rgb(0xffe680));
+      sk_head(c->look, IN_X + 16, y + 14);
+      C2D_DrawCircleSolid(IN_X + 25, y + 24, 0.5f, 4, sk_rgb(SK_WHITE));
+      C2D_DrawCircleSolid(IN_X + 25, y + 24, 0.5f, 3, sk_rgb(c->room[0] ? 0x58c322 : 0x9e9e9e));
+      char at[16] = "";
+      if (c->last_at) when(c->last_at, false, at, sizeof at);
+      float right = IN_X + IN_W - 8;
+      if (at[0]) sk_text(at, right, y + 3, 8.5f, c->unread ? CH_INK : CH_DIM, 2, 60);
+      sk_text(c->name, IN_X + 36, y + 2, 10.5f, CH_INK, 0, IN_W - 104);
+      char preview[128];
+      if (c->last[0]) snprintf(preview, sizeof preview, c->last_mine ? TR("You: %s") : "%s", c->last);
+      else snprintf(preview, sizeof preview, "%s", c->room[0] ? TR("Online") : TR("Say hi!"));
+      sk_text(preview, IN_X + 36, y + 16, 8.5f, c->unread ? CH_INK : CH_DIM, 0, IN_W - (c->unread ? 74 : 52));
+      if (c->unread) {
+        char u[8]; snprintf(u, sizeof u, c->unread > 99 ? "99+" : "%d", c->unread);
+        float uw = fmaxf(16, text_width(u, 8.5f) + 8);
+        fill_round(right - uw, y + 15, uw, 12, 6, sk_rgb(CH_INK));
+        text_draw(u, right - uw / 2, y + 15, 8.5f, sk_rgb(CH_YEL), 1);
+      }
+      if (sk_list_row_clicked(i) || (focus && K.a)) { S.peer = c->id; S.nm = 0; S.scroll = 0; S.content = 0; S.stick = true; S.menu = false; load_messages(); }
+      continue;
+    }
     fill_rect(IN_X + 2, y, IN_W - 4, row - 1, sk_rgb(focus ? SK_SELECT : i % 2 ? SK_ROW_ALT : SK_ROW));
     sk_head(c->look, IN_X + 14, y + 12);
     sk_text(c->name, IN_X + 28, y + 2, 10.5f, SK_TEXT, 0, 120);
     float bx = IN_X + IN_W - 6;
-    if (S.view == 0) {
-      sk_text(c->room[0] ? TR("Online") : TR("Offline"), IN_X + 28, y + 13, 8.5f, c->room[0] ? SK_GO : SK_DIM, 0, 80);
-      if (c->unread) {
-        char u[8];
-        snprintf(u, sizeof u, "%d", c->unread);
-        C2D_DrawCircleSolid(IN_X + 156, y + 12, 0.5f, 7, sk_rgb(0xd33a2c));
-        text_draw(u, IN_X + 156, y + 6, 8.5f, sk_rgb(SK_WHITE), 1);
-      }
-      if (sk_go(bx - 46, y + 3, 44, 17, TR("Chat"), true) || (focus && K.a)) { S.peer = c->id; S.nm = 0; S.message_page=0;S.text_offset=0;load_messages(); }
-      if (c->room[0] && sk_go(bx - 94, y + 3, 44, 17, TR("Visit"), true)) { net_goto(c->room, ""); ui_close(); return; }
-      if (sk_button(bx - 150, y + 3, 52, TR("Remove"), true)) friends_act("remove", c->id, "");
-    } else if (S.view == 1 && !outgoing) {
+    if (S.view == 1 && !outgoing) {
       sk_text(TR("wants to be your friend"), IN_X + 28, y + 13, 8.5f, SK_DIM, 0, 120);
       if (sk_go(bx - 52, y + 3, 50, 17, TR("Accept"), true) || (focus && K.a)) friends_act("accept", c->id, "");
       if (sk_button(bx - 110, y + 3, 54, TR("Decline"), true)) friends_act("reject", c->id, "");

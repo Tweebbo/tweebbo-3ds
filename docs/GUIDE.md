@@ -36,7 +36,7 @@ The Games and Casino buttons sit in the top corners of the touch-screen map. Gam
 
 Snow Storm targets the nearest rival automatically. Tap a rival to choose a target, or tap again to return to automatic targeting. Casino games on the console use credits; real-money chips are available only in the PC edition.
 
-Help → Offline opens the local public-room simulation with bots. A connection failure shows an error rather than silently moving you offline.
+Tweebbo always starts online. If the hotel cannot be reached (no Wi-Fi, no internet or the hotel is down), it switches to offline play by itself and says so, then goes back online on its own when the connection returns. Help → Offline also opens offline play by hand for the current session. Offline play has public rooms, the After Hours Bar and **My offline room**, a classic room you can furnish from an offline furniture box. Offline credits, furniture and the offline room are saved on the SD card only and never change your online credits or items.
 
 ## Saved progress
 

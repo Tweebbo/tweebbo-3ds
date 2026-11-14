@@ -1,7 +1,39 @@
+#include <stdlib.h>
 #include <string.h>
 #include "catalog.h"
 
+/* Direct lookup tables, built once by catalog_init() before the other threads start.
+ * Every furniture part drawn in a frame used to repeat several binary searches over the
+ * definitions and the variants (64-bit keys); a 512-item room spent ~10 ms of an Old 3DS
+ * frame on them. Without the tables (tests, or a failed allocation) the searches below run. */
+static u16 *def_slot;            /* definition id -> index + 1, 0 when unknown */
+static int *variant_lo, *variant_hi; /* variants of each definition, by definition index */
+
+void catalog_init(void) {
+  if (def_slot || furni_def_count <= 0 || furni_def_count >= 65535) return;
+  u16 *slot = calloc(65536, sizeof *slot);
+  int *lo = malloc((size_t)furni_def_count * sizeof *lo), *hi = malloc((size_t)furni_def_count * sizeof *hi);
+  bool ok = slot && lo && hi;
+  for (int i = 0; ok && i < furni_def_count; i++) {
+    if (slot[furni_defs[i].id] || (i && furni_defs[i - 1].id >= furni_defs[i].id)) ok = false;
+    else slot[furni_defs[i].id] = (u16)(i + 1);
+    if (ok) { lo[i] = 0; hi[i] = -1; }
+  }
+  for (int j = 0; ok && j < furni_variant_count; j++) {
+    int s = slot[furni_variants[j].def];
+    if (!s) continue;
+    s--;
+    if (hi[s] < lo[s]) { lo[s] = hi[s] = j; continue; }
+    if (hi[s] != j - 1) ok = false; /* variants of one definition must be contiguous */
+    else hi[s] = j;
+  }
+  if (!ok) { free(slot); free(lo); free(hi); return; }
+  variant_lo = lo; variant_hi = hi;
+  def_slot = slot;
+}
+
 const FurniDef *def_get(u16 id) {
+  if (def_slot) { u16 s = def_slot[id]; return s ? &furni_defs[s - 1] : NULL; }
   int lo = 0, hi = furni_def_count - 1;
   while (lo <= hi) {
     int mid = (lo + hi) / 2;
@@ -32,6 +64,20 @@ void def_size(u16 id, u8 rot, int *w, int *h) {
 }
 
 static const FurniVariant *find(u16 def, u8 rot, u8 state, u16 frame) {
+  u16 s = def_slot ? def_slot[def] : 0;
+  if (s) {
+    /* Only this definition's variants, with a 32-bit key. */
+    int lo = variant_lo[s - 1], hi = variant_hi[s - 1];
+    u32 key = (u32)rot << 24 | (u32)state << 16 | frame;
+    while (lo <= hi) {
+      int mid = (lo + hi) / 2;
+      const FurniVariant *v = &furni_variants[mid];
+      u32 k = (u32)v->rot << 24 | (u32)v->state << 16 | v->frame;
+      if (k == key) return v;
+      if (k < key) lo = mid + 1; else hi = mid - 1;
+    }
+    return NULL;
+  }
   int lo = 0, hi = furni_variant_count - 1;
   u64 key = (u64)def << 32 | (u64)rot << 24 | (u64)state << 16 | frame;
   while (lo <= hi) {

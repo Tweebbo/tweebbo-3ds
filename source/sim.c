@@ -1,5 +1,6 @@
 #include "gen/game_rooms.h"
 #include "sim.h"
+#include "language.h"
 #include "world.h"
 #include <stdlib.h>
 #include "assets.h"
@@ -47,7 +48,24 @@ static struct {
   u64 next_tick, next_spawn;
   int spawned;
   u32 credits;
+  /** "My offline room": a classic room the player furnishes from the offline furniture box. */
+  bool mine;
+  u32 next_item;
 } S;
+
+// ---------------------------------------------------------------- my offline room
+// Classic layout A with its original background. Furniture comes from a fixed box (OFFLINE_BOX),
+// never from the online inventory, and the layout is saved to the SD card only: offline play
+// cannot touch online credits or items.
+#define MY_ROOM "my-room"
+#define MY_ROOM_FILE DATA_DIR "/offline-room.txt"
+#define INV_BASE 900000u
+static const struct { u16 def; u8 count; } OFFLINE_BOX[] = {
+  {1009, 2}, {1015, 2}, {1016, 2}, {1064, 2}, {1006, 2}, {1012, 1}, {1004, 2}, {1025, 1}, {1005, 4}, {1001, 2},
+  {1023, 2}, {1017, 1}, {1018, 2}, {1028, 1}, {1029, 2}, {1032, 2}, {1033, 1}, {1053, 2}, {1046, 2}, {1073, 2},
+  {1075, 2}, {1071, 1}, {1081, 2}, {1082, 2}, {1060, 1}, {1061, 1}, {1045, 1}, {1050, 1}, {1052, 2}, {1246, 2},
+};
+static RoomModel my_model;
 
 // ---------------------------------------------------------------- helpers
 
@@ -584,11 +602,139 @@ static const char *model_key(const char *room) {
   return room;
 }
 
+static void my_room_save(void) {
+  FILE *f = fopen(MY_ROOM_FILE, "w");
+  if (!f) return;
+  for (int i = 0; i < SIM_ITEMS; i++)
+    if (S.items[i].used) fprintf(f, "%u %u %u %u %u\n", S.items[i].def, S.items[i].x, S.items[i].y, S.items[i].rot, S.items[i].z);
+  fclose(f);
+}
+
+/** Box entries still in the hand: the box count minus what stands in the room. */
+static int box_left(int box) {
+  int left = OFFLINE_BOX[box].count;
+  for (int i = 0; i < SIM_ITEMS; i++) if (S.items[i].used && S.items[i].def == OFFLINE_BOX[box].def) left--;
+  return left;
+}
+
+static void send_inventory(void) {
+  Writer w;
+  static u8 big[4096];
+  w_begin_into(&w, S_INVENTORY, big, sizeof big);
+  int n = 0;
+  for (int b = 0; b < (int)COUNT(OFFLINE_BOX); b++) if (def_get(OFFLINE_BOX[b].def)) { int l = box_left(b); n += l > 0 ? l : 0; }
+  w_var(&w, (u64)n);
+  for (int b = 0; b < (int)COUNT(OFFLINE_BOX); b++) {
+    if (!def_get(OFFLINE_BOX[b].def)) continue;
+    // Stable ids per box slot and copy, so the hand can tell copies apart.
+    for (int c = 0, l = box_left(b); c < l; c++) { w_var(&w, INV_BASE + (u32)b * 16 + (u32)c); w_u16(&w, OFFLINE_BOX[b].def); }
+  }
+  send(&w);
+}
+
+static void my_room_start(void) {
+  const RoomBackground *bg = NULL;
+  for (int i = 0; i < room_background_count; i++) if (!strcmp(room_backgrounds[i].model, "model_a")) bg = &room_backgrounds[i];
+  if (!bg) return;
+  my_model = (RoomModel){.key = "model_a", .name = "My offline room", .rows = bg->rows, .door_x = bg->door_x, .door_y = bg->door_y, .dir = 2};
+  S.model = &my_model;
+  S.mine = true;
+}
+
+static void my_room_load(void) {
+  FILE *f = fopen(MY_ROOM_FILE, "r");
+  if (!f) return;
+  unsigned def, x, y, rot, z;
+  for (int i = 0; i < SIM_ITEMS && fscanf(f, "%u %u %u %u %u", &def, &x, &y, &rot, &z) == 5;) {
+    if (!def_get((u16)def) || x >= S.w || y >= S.h) continue;
+    S.items[i++] = (SItem){true, ++S.next_item, (u16)def, (u8)x, (u8)y, (u8)rot, 0, (u16)z};
+  }
+  fclose(f);
+}
+
+/** Whether a piece fits in the offline room: every footprint tile on the floor, the door kept
+ *  clear, and no other piece below it except rugs. Stacked pieces (z > 0) and wall items only
+ *  need their anchor tile, as the client's Build Desk already checked the stack. */
+static bool my_room_fits(u16 def, int x, int y, u8 rot, u16 z, u32 except) {
+  const FurniDef *d = def_get(def);
+  if (!d) return false;
+  if (d->kind == KIND_WALL) return x >= 0 && y >= 0 && x < S.w && y < S.h;
+  if (z > 0) return tile(x, y);
+  int w, h;
+  def_size(def, rot, &w, &h);
+  for (int dy = 0; dy < h; dy++)
+    for (int dx = 0; dx < w; dx++) {
+      int tx = x + dx, ty = y + dy;
+      if (!tile(tx, ty) || (tx == S.model->door_x && ty == S.model->door_y)) return false;
+      for (int i = 0; i < SIM_ITEMS; i++) {
+        const SItem *o = &S.items[i];
+        const FurniDef *od = o->used && o->id != except ? def_get(o->def) : NULL;
+        if (!od || od->kind == KIND_WALL || !covers(o, tx, ty)) continue;
+        if (d->kind != KIND_FLOOR && od->kind != KIND_FLOOR) return false;
+      }
+    }
+  return true;
+}
+
+static SItem *free_slot(void) {
+  for (int i = 0; i < SIM_ITEMS; i++) if (!S.items[i].used) return &S.items[i];
+  return NULL;
+}
+
+static void item_added(const SItem *it) { Writer w; w_begin(&w, S_ITEM_ADD); w_item(&w, it); send(&w); }
+
+static void my_room_msg(SEnt *e, u8 kind, Reader *r) {
+  (void)e;
+  if (kind == C_PLACE) {
+    u32 inv = (u32)r_var(r); u8 x = r_u8(r), y = r_u8(r), rot = r_u8(r); u16 z = r_u16(r);
+    u32 b = (inv - INV_BASE) / 16;
+    if (r->err || inv < INV_BASE || b >= COUNT(OFFLINE_BOX) || box_left((int)b) <= 0) { notice(TR("That item is not in your offline box.")); return; }
+    if (!my_room_fits(OFFLINE_BOX[b].def, x, y, rot, z, 0)) { notice(TR("That spot is not free.")); return; }
+    SItem *it = free_slot();
+    if (!it) { notice(TR("Your offline room is full.")); return; }
+    *it = (SItem){true, ++S.next_item, OFFLINE_BOX[b].def, x, y, rot, 0, z};
+    { Writer w; w_begin(&w, S_INV_REMOVE); w_var(&w, inv); send(&w); }
+    item_added(it);
+    my_room_save();
+    return;
+  }
+  if (kind == C_MOVE) {
+    SItem *it = item((u32)r_var(r)); u8 x = r_u8(r), y = r_u8(r), rot = r_u8(r); u16 z = r_u16(r);
+    if (r->err || !it) return;
+    // A refused move sends the piece back to where it was, so the client does not keep the ghost spot.
+    if (!my_room_fits(it->def, x, y, rot, z, it->id)) { notice(TR("That spot is not free.")); item_update(it); return; }
+    it->x = x; it->y = y; it->rot = rot; it->z = z;
+    item_update(it);
+    my_room_save();
+    return;
+  }
+  if (kind == C_ROTATE) {
+    SItem *it = item((u32)r_var(r));
+    if (r->err || !it) return;
+    u8 rot = def_rotation(it->def, (u8)((it->rot + 1) & 3));
+    if (!my_room_fits(it->def, it->x, it->y, rot, it->z, it->id)) { notice(TR("There is no room to turn it here.")); return; }
+    it->rot = rot;
+    item_update(it);
+    my_room_save();
+    return;
+  }
+  if (kind == C_PICKUP) {
+    SItem *it = item((u32)r_var(r));
+    if (r->err || !it) return;
+    { Writer w; w_begin(&w, S_ITEM_REMOVE); w_var(&w, it->id); send(&w); }
+    it->used = false;
+    my_room_save();
+    send_inventory();
+  }
+}
+
 void sim_start(const char *room_key, u64 now) {
   memset(&S, 0, sizeof S);
+  bool mine = room_key && !strcmp(room_key, MY_ROOM);
   room_key = model_key(room_key ? room_key : "lobby");
   S.model = &room_models[0];
   for (int i = 0; i < room_model_count; i++) if (!strcmp(room_models[i].key, room_key)) S.model = &room_models[i];
+  if (mine) my_room_start();
   const char *p = S.model->rows;
   int y = 0, w = 0;
   memset(S.rows, 'x', sizeof S.rows);
@@ -608,6 +754,7 @@ void sim_start(const char *room_key, u64 now) {
     const RoomItem *src = &S.model->items[i];
     S.items[i] = (SItem){true, src->id, src->def, src->x, src->y, src->rot, 0, src->z};
   }
+  if (S.mine) my_room_load();
   S.next_eid = 1;
   S.next_guest = 1000;
   S.next_tick = now + TICK_MS;
@@ -641,10 +788,11 @@ static void join(const char *token, u64 now) {
   static Writer snapshot;
   Writer *room = &snapshot;
   w_begin_into(room, S_ROOM, big, sizeof big);
-  w_str(room, model_slug(S.model->key)); w_str(room, S.model->name); w_str(room, S.model->key);
+  w_str(room, S.mine ? MY_ROOM : model_slug(S.model->key)); w_str(room, S.mine ? TR(S.model->name) : S.model->name); w_str(room, S.model->key);
   w_u8(room, S.w); w_u8(room, S.h); w_str(room, rows);
   w_u8(room, S.model->door_x); w_u8(room, S.model->door_y);
-  w_var(room, 0); w_str(room, "");
+  // In the offline room the player is the owner, so build mode is available.
+  w_var(room, S.mine ? e->guest : 0); w_str(room, S.mine ? name : "");
   int items = 0;
   for (int i = 0; i < SIM_ITEMS; i++) items += S.items[i].used;
   w_var(room, (u64)items);
@@ -653,6 +801,7 @@ static void join(const char *token, u64 now) {
   for (int i = 0; i < SIM_ENTS; i++) if (S.ents[i].used) w_ent(room, &S.ents[i]);
   send(room);
   online();
+  if (S.mine) send_inventory();
   (void)now;
 }
 
@@ -711,6 +860,11 @@ void sim_receive(const u8 *data, int len) {
       break;
     }
     case C_DRINK: { u32 id = (u32)r_var(&r); u8 drink = r_u8(&r); if (!r.err) request_drink(e, id, drink); break; }
+    case C_PLACE: case C_MOVE: case C_ROTATE: case C_PICKUP:
+      if (S.mine) my_room_msg(e, kind, &r);
+      else notice(TR("Furnish your own room offline: open Rooms and choose My offline room."));
+      break;
+    case C_BADGE_STYLE: case C_TYPING: case C_ACTIVE: break;
     default:
       notice("Not available offline yet.");
       break;

@@ -2,7 +2,7 @@ SRC := ../source
 CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-format-truncation -I$(SRC)
 OBJS := $(SRC)/proto.c $(SRC)/path.c $(SRC)/sim.c $(SRC)/world.c $(SRC)/catalog.c $(SRC)/gen/assets.c
 
-all: host_test door_test anim_test protocol_test power lookup-cache furniture-use furniture-features furniture-transport
+all: host_test door_test anim_test protocol_test power lookup-cache furniture-use furniture-features furniture-transport walk-pad catalog-lookup
 
 effects-pixels: effects-pixels-test.c $(SRC)/avatar_effects.c $(SRC)/gen/avatar_effect_data.c $(SRC)/gen/assets.c
 	cc $(CFLAGS) -Istubs -include stdbool.h -o effects-pixels-test effects-pixels-test.c $(SRC)/gen/avatar_effect_data.c $(SRC)/gen/assets.c -lm
@@ -22,6 +22,11 @@ furniture-use: furniture-use-test.c $(SRC)/sim.c $(SRC)/world.c $(SRC)/catalog.c
 	./furniture-use-test
 .PHONY: furniture-use
 
+walk-pad: walk-pad-test.c $(SRC)/walk_pad.h $(SRC)/common.h
+	cc $(CFLAGS) -o walk-pad-test walk-pad-test.c -lm
+	./walk-pad-test
+.PHONY: walk-pad
+
 power: power_test http_idle_test
 
 power_test: power.c $(SRC)/frame_pacing.h $(SRC)/world_activity.h $(SRC)/world.c
@@ -37,6 +42,11 @@ lookup-cache: lookup-cache.c $(SRC)/world.c $(SRC)/lookup_cache.h
 	cc $(CFLAGS) -O2 -ffunction-sections -fdata-sections -o lookup-cache-test lookup-cache.c $(SRC)/world.c -Wl,--gc-sections -lm
 	./lookup-cache-test
 .PHONY: lookup-cache
+
+catalog-lookup: catalog-lookup-test.c $(SRC)/catalog.c $(SRC)/gen/assets.c
+	cc $(CFLAGS) -O2 -o catalog-lookup-test catalog-lookup-test.c $(SRC)/catalog.c $(SRC)/gen/assets.c -lm
+	./catalog-lookup-test
+.PHONY: catalog-lookup
 
 download_test: download_test.c $(SRC)/download.c $(SRC)/ws.c $(SRC)/conn.c
 	cc $(CFLAGS) -DNO_TLS -pthread -o $@ $^

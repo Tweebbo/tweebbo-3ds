@@ -76,6 +76,11 @@ float sk_text(const char *s, float x, float y, float size, u32 rgb, int align, f
 /** Multi-line text within `w`; returns the height used. */
 int sk_paragraph_page(const char *s, int offset, float x, float y, float w, float size, u32 rgb, int max_lines);
 float sk_paragraph(const char *s, float x, float y, float w, float size, u32 rgb, int max_lines);
+/** Lines a paragraph needs at width w (and its widest line), without drawing it. */
+int sk_measure(const char *s, float w, float size, int max_lines, float *widest);
+/** Clips drawing to a rectangle of the bottom screen until sk_clip_off(). */
+void sk_clip(float x, float y, float w, float h);
+void sk_clip_off(void);
 
 /** List scrolled with the stylus (dragging) or the D-Pad. */
 typedef struct {

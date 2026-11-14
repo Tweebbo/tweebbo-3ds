@@ -10,6 +10,19 @@
 
 _Static_assert(sizeof(Ent)<=128&&sizeof(Item)<=56,"Native movement must preserve entity and item memory budgets");
 _Static_assert(MAX_SIDE<=64,"Packed heights use the existing 64-tile coordinate limit");
+void world_set_away_text(u32 id, const char *text) {
+  int slot = -1;
+  for (int i = 0; i < 16; i++) if (W.away_text[i].id == id) { slot = i; break; }
+  if (!text[0]) { if (slot >= 0) W.away_text[slot].id = 0; return; }
+  for (int i = 0; i < 16 && slot < 0; i++) if (!W.away_text[i].id || !world_ent(W.away_text[i].id)) slot = i;
+  if (slot < 0) return;
+  W.away_text[slot].id = id;
+  snprintf(W.away_text[slot].text, sizeof W.away_text[slot].text, "%s", text);
+}
+const char *world_away_text(u32 id) {
+  for (int i = 0; i < 16; i++) if (W.away_text[i].id == id) return W.away_text[i].text;
+  return "";
+}
 extern bool wired_visuals_click_through(bool user,u32 id) __attribute__((weak));
 extern void wired_visuals_reset(void) __attribute__((weak));
 extern void wired_visuals_forget(bool user,u32 id) __attribute__((weak));
@@ -117,6 +130,16 @@ bool world_walkable_tile(int x,int y){
   if(x<0||y<0||x>=W.w||y>=W.h)return false;
   if(world_tile(x,y))return true;
   const Item *item=world_item_at(x,y);return item&&def_height_helper(def_get(item->def))==2;
+}
+bool world_walk_passable(int x,int y,bool goal){
+  if(!world_walkable_tile(x,y))return false;
+  Item *it=world_item_at(x,y);
+  const FurniDef *d=it?def_get(it->def):NULL;
+  if(!d)return true;
+  if(d->kind==KIND_FLOOR)return true;
+  if(d->flags&DEF_GATE)return it->state>0;
+  if(d->kind==KIND_SIT||(d->flags&(DEF_LAY|DEF_TELEPORTER)))return goal;
+  return false;
 }
 
 bool world_supports_items(const Item *item) {
@@ -318,9 +341,12 @@ void world_handle(const u8 *data, int len) {
       r_str(&r, W.owner_name, sizeof W.owner_name);
       if(wired_visuals_reset)wired_visuals_reset();
       memset(W.items, 0, sizeof W.items);
+      W.items_total = W.items_hidden = 0;
       for (int n = (int)r_var(&r), i = 0; n > 0 && !r.err; n--) {
         Item it; read_item(&r, &it,precise);
-        if (i < MAX_ITEMS) W.items[i++] = it;
+        if (r.err) break;
+        W.items_total++;
+        if (i < MAX_ITEMS) W.items[i++] = it; else W.items_hidden++;
       }
       memset(W.ents, 0, sizeof W.ents);
       for (int n = (int)r_var(&r), i = 0; n > 0 && !r.err; n--) {
@@ -364,6 +390,22 @@ void world_handle(const u8 *data, int len) {
         u8 action = r_u8(&r), dance = r_u8(&r);
         u32 left = (u32)r_var(&r);
         if (e && !r.err) { e->action = action; e->dance = dance; e->action_until = left ? now + left : 0; }
+      }
+      break;
+    case S_AWAY:
+      for (int n = (int)r_var(&r); n > 0 && !r.err; n--) {
+        Ent *e = world_ent((u32)r_var(&r));
+        u8 state = r_u8(&r);
+        char text[28];
+        r_str(&r, text, sizeof text);
+        if (e && !r.err) { e->away = state; world_set_away_text(e->id, state == 2 ? text : ""); }
+      }
+      break;
+    case S_BADGE_STYLE:
+      for (int n = (int)r_var(&r); n > 0 && !r.err; n--) {
+        Ent *e = world_ent((u32)r_var(&r));
+        u8 style = r_u8(&r);
+        if (e && !r.err) e->badge_style = style < BADGE_STYLE_COUNT ? style : 0;
       }
       break;
     case S_DEVICE:
@@ -523,7 +565,16 @@ void world_handle(const u8 *data, int len) {
       break;
     case S_ONLINE: W.online = (int)r_var(&r); break;
     case S_ITEM_ADD:
-    case S_ITEM_UPDATE: { Item it; read_item(&r, &it,precise); if (!r.err) { put_item(&it); on_item(it.id); } break; }
+    case S_ITEM_UPDATE: {
+      Item it; read_item(&r, &it,precise);
+      if (!r.err) {
+        bool known = world_item(it.id) != NULL;
+        if (put_item(&it)) { if (!known && height_packet_base(kind) == S_ITEM_ADD) W.items_total++; }
+        else if (height_packet_base(kind) == S_ITEM_ADD) { W.items_total++; W.items_hidden++; }
+        on_item(it.id);
+      }
+      break;
+    }
     case S_SLIDE: {
       u64 count=r_var(&r);if(r.err||count>MAX_ITEMS)break;
       Reader scan=r;Item scratch;
@@ -539,7 +590,13 @@ void world_handle(const u8 *data, int len) {
       }
       break;
     }
-    case S_ITEM_REMOVE: { Item *it = world_item((u32)r_var(&r)); if(it){if(wired_visuals_forget)wired_visuals_forget(false,it->id);it->used=false;} break; }
+    case S_ITEM_REMOVE: {
+      Item *it = world_item((u32)r_var(&r));
+      if(it){if(wired_visuals_forget)wired_visuals_forget(false,it->id);it->used=false;}
+      else if(!r.err&&W.items_hidden)W.items_hidden--; /* one of the items this console could not keep */
+      if(!r.err&&W.items_total)W.items_total--;
+      break;
+    }
     case S_NOTICE: r_str(&r, text, sizeof text); if (!r.err) on_notice(text); break;
     case S_ENTITY_NAME: {
       Ent *e = world_ent((u32)r_var(&r));
